@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -27,10 +28,11 @@ type storeScope struct {
 }
 
 type desiredStore struct {
-	path  string
-	scope storeScope
-	db    *sql.DB
-	lock  *flock.Flock
+	path   string
+	scope  storeScope
+	db     *sql.DB
+	lock   *flock.Flock
+	httpMu sync.Mutex
 }
 
 func prepareStorePath(path string) (string, error) {

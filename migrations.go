@@ -106,6 +106,29 @@ CREATE INDEX leases_by_renewer ON leases(renewer_principal_id);
 
 CREATE VIEW lease_diagnostics AS
 SELECT service_name, backend_name, expires_at, last_heartbeat_at, policy FROM leases;
+`, `
+CREATE TABLE http_registrations (
+    name TEXT PRIMARY KEY REFERENCES services(name) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('explicit', 'peer')),
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    protocol TEXT NOT NULL CHECK (protocol IN ('http', 'https')),
+    dials TEXT NOT NULL CHECK (json_valid(dials)),
+    deleting INTEGER NOT NULL DEFAULT 0 CHECK (deleting IN (0, 1))
+) STRICT;
+
+-- One writer serializes these complete-anchor changes. Retain metadata after
+-- deletion so an ETag issued for an old service can never be reused.
+CREATE TABLE http_operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('put', 'delete')),
+    previous_revision INTEGER NOT NULL,
+    prior_hash TEXT NOT NULL,
+    desired_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'failed')),
+    created_at INTEGER NOT NULL
+) STRICT;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

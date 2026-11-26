@@ -69,31 +69,54 @@ func (h *Handler) writeProblem(w http.ResponseWriter, requestID string, problem 
 }
 
 func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
-	var method string
-	switch r.URL.EscapedPath() {
-	case "/api/v1/me":
-		method = http.MethodGet
-	case "/api/v1/validate":
-		method = http.MethodPost
+	path := r.URL.EscapedPath()
+	name, named := strings.CutPrefix(path, "/api/v1/services/")
+	if named && !configName.MatchString(name) {
+		return apiNotFound()
+	}
+	var allow string
+	switch {
+	case path == "/api/v1/me", path == "/api/v1/services":
+		if r.Method != http.MethodGet {
+			allow = http.MethodGet
+		}
+	case path == "/api/v1/validate":
+		if r.Method != http.MethodPost {
+			allow = http.MethodPost
+		}
+	case named:
+		if r.Method != http.MethodGet && r.Method != http.MethodPut && r.Method != http.MethodDelete {
+			allow = "GET, PUT, DELETE"
+		}
 	default:
 		return apiNotFound()
 	}
-	if r.Method != method {
-		w.Header().Set("Allow", method)
+	if allow != "" {
+		w.Header().Set("Allow", allow)
 		return &apiProblem{http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"}
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		return invalidInput("this endpoint does not accept query parameters")
 	}
-	if method == http.MethodGet {
-		h.writeIdentity(w, identity)
-		return nil
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/api/v1/me":
+			h.writeIdentity(w, identity)
+			return nil
+		case "/api/v1/services":
+			return h.listHTTPServices(w, r, identity)
+		default:
+			return h.getHTTPService(w, r, identity, name)
+		}
 	}
 	if !h.gate.validationLimit.Allow() {
 		w.Header().Set("Retry-After", "1")
-		return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many validation requests"}
+		return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many registration requests"}
 	}
-	return h.validate(w, r, identity)
+	if path == "/api/v1/validate" {
+		return h.validate(w, r, identity)
+	}
+	return h.writeHTTPService(w, r, identity, name)
 }
 
 type certificateGrant struct {

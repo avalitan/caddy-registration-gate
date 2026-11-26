@@ -41,6 +41,12 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 			if gate.Namespace != "" || !d.AllArgs(&gate.Namespace) {
 				return nil, d.ArgErr()
 			}
+		case "http_registration":
+			var config HTTPRegistrationConfig
+			if gate.HTTPRegistration != nil || !d.AllArgs(&config.Listener, &config.Domain) {
+				return nil, d.ArgErr()
+			}
+			gate.HTTPRegistration = &config
 		case "upstream_policy":
 			if gate.UpstreamPolicy != nil || d.NextArg() {
 				return nil, d.ArgErr()

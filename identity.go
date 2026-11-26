@@ -115,8 +115,23 @@ func (g *Gate) authenticate(r *http.Request) (authenticatedIdentity, error) {
 	if store == nil {
 		return authenticatedIdentity{}, fmt.Errorf("registration database is unavailable")
 	}
+	principalID, err := activePrincipal(r.Context(), store.db, key)
+	if err != nil {
+		return authenticatedIdentity{}, err
+	}
+	return authenticatedIdentity{
+		principalID: principalID, trustDomain: domain, credentialID: key.id(),
+		certificateFingerprint: sha256.Sum256(leaf.Raw), certificate: leaf,
+	}, nil
+}
+
+type registryQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func activePrincipal(ctx context.Context, query registryQuery, key credentialKey) (string, error) {
 	var principalID string
-	err := store.db.QueryRowContext(r.Context(), `
+	err := query.QueryRowContext(ctx, `
 		SELECT p.id FROM credentials c
 		JOIN principals p ON p.id = c.principal_id
 		JOIN trust_domains t ON t.name = c.trust_domain
@@ -124,13 +139,10 @@ func (g *Gate) authenticate(r *http.Request) (authenticatedIdentity, error) {
 		  AND t.enabled = 1 AND c.status = 'active' AND p.status = 'active'`,
 		key.domain, key.spki[:]).Scan(&principalID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return authenticatedIdentity{}, errUnauthenticated
+		return "", errUnauthenticated
 	}
 	if err != nil {
-		return authenticatedIdentity{}, fmt.Errorf("look up registration principal: %w", err)
+		return "", fmt.Errorf("look up registration principal: %w", err)
 	}
-	return authenticatedIdentity{
-		principalID: principalID, trustDomain: domain, credentialID: key.id(),
-		certificateFingerprint: sha256.Sum256(leaf.Raw), certificate: leaf,
-	}, nil
+	return principalID, nil
 }

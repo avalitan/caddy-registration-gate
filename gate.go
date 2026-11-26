@@ -33,14 +33,15 @@ func init() {
 
 // Gate holds administrator settings shared by the registration handlers.
 type Gate struct {
-	AdminSocket          string                `json:"admin_socket"`
-	Database             string                `json:"database,omitempty"`
-	ManagedAnchor        string                `json:"managed_anchor"`
-	Namespace            string                `json:"namespace"`
-	TrustDomains         map[string][]string   `json:"trust_domains"`
-	BootstrapCredentials map[string][]string   `json:"bootstrap_credentials,omitempty"`
-	UpstreamPolicy       *UpstreamPolicyConfig `json:"upstream_policy,omitempty"`
-	Authorization        []AuthorizationRule   `json:"authorization,omitempty"`
+	AdminSocket          string                  `json:"admin_socket"`
+	Database             string                  `json:"database,omitempty"`
+	ManagedAnchor        string                  `json:"managed_anchor"`
+	Namespace            string                  `json:"namespace"`
+	TrustDomains         map[string][]string     `json:"trust_domains"`
+	BootstrapCredentials map[string][]string     `json:"bootstrap_credentials,omitempty"`
+	UpstreamPolicy       *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
+	Authorization        []AuthorizationRule     `json:"authorization,omitempty"`
+	HTTPRegistration     *HTTPRegistrationConfig `json:"http_registration,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
@@ -71,6 +72,12 @@ func (g *Gate) Provision(_ caddy.Context) error {
 	}
 	if len(g.TrustDomains) == 0 {
 		return fmt.Errorf("at least one trust domain is required")
+	}
+	if g.HTTPRegistration != nil {
+		if !configName.MatchString(g.HTTPRegistration.Listener) || canonicalHostname(g.HTTPRegistration.Domain) == "" {
+			return fmt.Errorf("http_registration requires a valid listener name and DNS domain")
+		}
+		g.HTTPRegistration.Domain = canonicalHostname(g.HTTPRegistration.Domain)
 	}
 	policy, err := compileUpstreamPolicy(g.UpstreamPolicy)
 	if err != nil {

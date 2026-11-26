@@ -183,7 +183,7 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 		return resolvedUpstream{}, fmt.Errorf("upstream port must be between 1 and 65535")
 	}
 	port := uint16(target.port)
-	if !slices.ContainsFunc(p.ports, func(r portRange) bool { return r.first <= port && port <= r.last }) {
+	if !p.allowsPort(port) {
 		return resolvedUpstream{}, fmt.Errorf("upstream port is not permitted")
 	}
 
@@ -215,22 +215,30 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 
 	dials := make([]netip.AddrPort, 0, len(addresses))
 	for _, addr := range addresses {
-		if !addr.IsValid() || addr.Zone() != "" {
-			return resolvedUpstream{}, fmt.Errorf("upstream address is invalid")
-		}
-		addr = addr.Unmap()
-		if addr.IsUnspecified() || addr.IsMulticast() || addr.Is6() && addr.IsLinkLocalUnicast() ||
-			addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) ||
-			!slices.ContainsFunc(p.cidrs, func(cidr netip.Prefix) bool { return cidr.Contains(addr) }) {
+		if !p.allowsIP(addr) {
 			return resolvedUpstream{}, fmt.Errorf("upstream address is not permitted")
 		}
-		dials = append(dials, netip.AddrPortFrom(addr, port))
+		dials = append(dials, netip.AddrPortFrom(addr.Unmap(), port))
 	}
 	if len(dials) == 0 {
 		return resolvedUpstream{}, errUpstreamResolution
 	}
 	slices.SortFunc(dials, netip.AddrPort.Compare)
 	return resolvedUpstream{host: host, protocol: protocol, dials: slices.Compact(dials)}, nil
+}
+
+func (p upstreamPolicy) allowsPort(port uint16) bool {
+	return slices.ContainsFunc(p.ports, func(r portRange) bool { return r.first <= port && port <= r.last })
+}
+
+func (p upstreamPolicy) allowsIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	return !addr.IsUnspecified() && !addr.IsMulticast() && !(addr.Is6() && addr.IsLinkLocalUnicast()) &&
+		addr != netip.AddrFrom4([4]byte{255, 255, 255, 255}) &&
+		slices.ContainsFunc(p.cidrs, func(cidr netip.Prefix) bool { return cidr.Contains(addr) })
 }
 
 // proxyHandler only emits checked numeric socket addresses. Preserve the TLS
