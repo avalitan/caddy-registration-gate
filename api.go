@@ -1,0 +1,258 @@
+package registrationgate
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+type apiProblem struct {
+	status  int
+	code    string
+	message string
+}
+
+func invalidInput(message string) *apiProblem {
+	return &apiProblem{http.StatusBadRequest, "invalid_input", message}
+}
+
+func apiNotFound() *apiProblem {
+	return &apiProblem{http.StatusNotFound, "not_found", "resource not found"}
+}
+
+func apiDenied() *apiProblem {
+	return &apiProblem{http.StatusForbidden, "denied", "operation is not permitted"}
+}
+
+func apiUnavailable() *apiProblem {
+	return &apiProblem{http.StatusServiceUnavailable, "unavailable", "registration service is temporarily unavailable"}
+}
+
+func writeAPIJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
+	requestID := rand.Text()
+	w.Header().Set("X-Request-ID", requestID)
+	w.Header().Set("Cache-Control", "no-store")
+	identity, err := h.gate.authenticate(r)
+	if err != nil {
+		problem := apiUnavailable()
+		if errors.Is(err, errUnauthenticated) {
+			problem = &apiProblem{http.StatusUnauthorized, "unauthenticated", "an active client credential is required"}
+		}
+		h.writeProblem(w, requestID, problem)
+		return
+	}
+	if problem := h.dispatchAPI(w, r, identity); problem != nil {
+		h.writeProblem(w, requestID, problem)
+	}
+}
+
+func (h *Handler) writeProblem(w http.ResponseWriter, requestID string, problem *apiProblem) {
+	if h.logger != nil && (problem.status == http.StatusUnauthorized || problem.status == http.StatusForbidden) {
+		h.logger.Warn("registration API denied request", "request_id", requestID, "error_code", problem.code)
+	}
+	writeAPIJSON(w, problem.status, struct {
+		Error     string `json:"error"`
+		Message   string `json:"message"`
+		RequestID string `json:"request_id"`
+	}{problem.code, problem.message, requestID})
+}
+
+func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
+	var method string
+	switch r.URL.EscapedPath() {
+	case "/api/v1/me":
+		method = http.MethodGet
+	case "/api/v1/validate":
+		method = http.MethodPost
+	default:
+		return apiNotFound()
+	}
+	if r.Method != method {
+		w.Header().Set("Allow", method)
+		return &apiProblem{http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"}
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return invalidInput("this endpoint does not accept query parameters")
+	}
+	if method == http.MethodGet {
+		h.writeIdentity(w, identity)
+		return nil
+	}
+	if !h.gate.validationLimit.Allow() {
+		w.Header().Set("Retry-After", "1")
+		return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many validation requests"}
+	}
+	return h.validate(w, r, identity)
+}
+
+type certificateGrant struct {
+	Capability      permission `json:"capability"`
+	Resource        string     `json:"resource"`
+	DeniedResources []string   `json:"denied_resources,omitempty"`
+}
+
+func (p authorizationPolicy) certificateGrants(identity authenticatedIdentity) []certificateGrant {
+	grants := make([]certificateGrant, 0)
+	for rule, allowed := range p {
+		requirements := permissionRules[rule.permission]
+		if !allowed || rule.domain != identity.trustDomain || requirements.san == "" {
+			continue
+		}
+		grant := certificateGrant{Capability: rule.permission, Resource: rule.resource}
+		if rule.resource != "*" {
+			if !p.permits(identity, rule.permission, rule.resource) {
+				continue
+			}
+		} else {
+			if requirements.namedResource || !hasCertificateGrant(identity, requirements.san) {
+				continue
+			}
+			for denied, allowed := range p {
+				if !allowed && denied.domain == rule.domain && denied.permission == rule.permission {
+					grant.DeniedResources = append(grant.DeniedResources, denied.resource)
+				}
+			}
+			sort.Strings(grant.DeniedResources)
+		}
+		grants = append(grants, grant)
+	}
+	seen := make(map[string]bool)
+	for _, uri := range identity.certificate.URIs {
+		if uri == nil {
+			continue
+		}
+		name, ok := strings.CutPrefix(uri.String(), grantURN+"resource:")
+		if ok && !seen[name] && p.permits(identity, backendContribute, name) {
+			grants = append(grants, certificateGrant{Capability: backendContribute, Resource: name})
+			seen[name] = true
+		}
+	}
+	sort.Slice(grants, func(i, j int) bool {
+		if grants[i].Capability != grants[j].Capability {
+			return grants[i].Capability < grants[j].Capability
+		}
+		return grants[i].Resource < grants[j].Resource
+	})
+	return grants
+}
+
+type identityPolicySummary struct {
+	AuthorizationDefault string   `json:"authorization_default"`
+	UpstreamProtocols    []string `json:"upstream_protocols"`
+	DirectPeerAllowed    bool     `json:"direct_peer_allowed"`
+}
+
+func (h *Handler) writeIdentity(w http.ResponseWriter, identity authenticatedIdentity) {
+	writeAPIJSON(w, http.StatusOK, struct {
+		PrincipalID       string                `json:"principal_id"`
+		TrustDomain       string                `json:"trust_domain"`
+		CredentialID      string                `json:"credential_id"`
+		CertificateSHA256 string                `json:"certificate_sha256"`
+		Grants            []certificateGrant    `json:"grants"`
+		Policies          identityPolicySummary `json:"policies"`
+	}{
+		PrincipalID: identity.principalID, TrustDomain: identity.trustDomain,
+		CredentialID: hex.EncodeToString(identity.credentialID[:]), CertificateSHA256: hex.EncodeToString(identity.certificateFingerprint[:]),
+		Grants: h.gate.authorization.certificateGrants(identity),
+		Policies: identityPolicySummary{
+			AuthorizationDefault: "deny",
+			UpstreamProtocols:    append([]string{}, h.gate.upstreamPolicy.protocols...),
+			DirectPeerAllowed:    h.gate.upstreamPolicy.allowDirectPeer,
+		},
+	})
+}
+
+func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
+	object, problem := readJSONObject(w, r)
+	if problem != nil {
+		return problem
+	}
+	for key := range object {
+		if key != "name" && key != "service" {
+			return invalidInput("unknown validation field")
+		}
+	}
+	name, ok := object["name"].(string)
+	if !ok || !configName.MatchString(name) {
+		return invalidInput("invalid service name")
+	}
+	service, ok := object["service"].(map[string]any)
+	if !ok {
+		return invalidInput("service must be a JSON object")
+	}
+	upstream, problem := serviceInput(service)
+	if problem != nil {
+		return problem
+	}
+	condition, problem := requestedRevision(r.Header)
+	if problem != nil {
+		return problem
+	}
+	store := h.gate.store.Load()
+	if store == nil {
+		return apiUnavailable()
+	}
+
+	target := resourceAccess{name: name, route: httpRoute}
+	var mode, serviceType string
+	var revision int64
+	err := store.db.QueryRowContext(r.Context(), `
+		SELECT owner_principal_id, service_type, mode, listener_name, revision
+		FROM services WHERE name = ?`, name).Scan(&target.serviceOwner, &serviceType, &mode, &target.listener, &revision)
+	policy := h.gate.authorization
+	var operation string
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		operation = "create"
+		if !policy.allows(identity, serviceCreate, target) {
+			return apiDenied()
+		}
+	case err != nil:
+		return apiUnavailable()
+	default:
+		operation = "replace"
+		target.shared = mode == "shared"
+		if serviceType == "tcp" {
+			target.route = string(l4TCP)
+		}
+		if !policy.allows(identity, serviceRead, target) {
+			return apiNotFound()
+		}
+		if !policy.allows(identity, serviceManage, target) {
+			return apiDenied()
+		}
+		if serviceType != "http" || target.shared {
+			return &apiProblem{http.StatusUnprocessableEntity, "unsupported", "only independent HTTP services can be validated here"}
+		}
+	}
+	if !condition.matches(revision) {
+		return &apiProblem{http.StatusPreconditionFailed, "precondition_failed", "service revision precondition failed"}
+	}
+	if _, err := h.gate.upstreamPolicy.resolve(r.Context(), upstream, systemUpstreamResolver); err != nil {
+		if errors.Is(err, errUpstreamResolution) {
+			return apiUnavailable()
+		}
+		return apiDenied()
+	}
+	if revision != 0 {
+		w.Header().Set("ETag", revisionETag(revision))
+	}
+	writeAPIJSON(w, http.StatusOK, struct {
+		Name      string `json:"name"`
+		Operation string `json:"operation"`
+		Status    string `json:"status"`
+		Revision  int64  `json:"revision,omitempty"`
+	}{name, operation, "validated", revision})
+	return nil
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"golang.org/x/time/rate"
 )
 
 const moduleName = "registration_gate"
@@ -45,6 +47,7 @@ type Gate struct {
 	store                atomic.Pointer[desiredStore]
 	upstreamPolicy       upstreamPolicy
 	authorization        authorizationPolicy
+	validationLimit      *rate.Limiter
 }
 
 func (*Gate) CaddyModule() caddy.ModuleInfo {
@@ -97,6 +100,7 @@ func (g *Gate) Provision(_ caddy.Context) error {
 	g.bootstrapCredentials = credentials
 	g.upstreamPolicy = policy
 	g.authorization = authorization
+	g.validationLimit = rate.NewLimiter(10, 20)
 	return nil
 }
 
@@ -170,7 +174,8 @@ func (g *Gate) Stop() error {
 
 // Handler is a terminal handler for the registration API route.
 type Handler struct {
-	gate *Gate
+	gate   *Gate
+	logger *slog.Logger
 }
 
 func (*Handler) CaddyModule() caddy.ModuleInfo {
@@ -183,6 +188,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return err
 	}
 	h.gate = app.(*Gate)
+	h.logger = ctx.Slogger()
 	if h.gate.upstreamPolicy.allowDirectPeer {
 		server, ok := ctx.Value(caddyhttp.ServerCtxKey).(*caddyhttp.Server)
 		if !ok || server == nil {
@@ -224,15 +230,7 @@ func (g *Gate) trustDomain(state *tls.ConnectionState) string {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
-	if _, err := h.gate.authenticate(r); err != nil {
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, errUnauthenticated) {
-			status = http.StatusUnauthorized
-		}
-		http.Error(w, http.StatusText(status), status)
-		return nil
-	}
-	http.NotFound(w, r)
+	h.serveAPI(w, r)
 	return nil
 }
 

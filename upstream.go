@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 )
+
+var errUpstreamResolution = errors.New("upstream hostname resolution unavailable")
 
 // UpstreamPolicyConfig defines the administrator's baseline HTTP destinations.
 type UpstreamPolicyConfig struct {
@@ -205,7 +208,7 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 		defer cancel()
 		answers, err := resolver.LookupNetIP(lookupCtx, p.dnsNetwork, host+".")
 		if err != nil {
-			return resolvedUpstream{}, fmt.Errorf("resolve upstream hostname: %w", err)
+			return resolvedUpstream{}, fmt.Errorf("%w: %w", errUpstreamResolution, err)
 		}
 		addresses = answers
 	}
@@ -224,7 +227,7 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 		dials = append(dials, netip.AddrPortFrom(addr, port))
 	}
 	if len(dials) == 0 {
-		return resolvedUpstream{}, fmt.Errorf("upstream hostname has no usable addresses")
+		return resolvedUpstream{}, errUpstreamResolution
 	}
 	slices.SortFunc(dials, netip.AddrPort.Compare)
 	return resolvedUpstream{host: host, protocol: protocol, dials: slices.Compact(dials)}, nil
