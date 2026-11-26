@@ -56,12 +56,22 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.ArgErr()
 			}
 			gate.TrustDomains[args[0]] = append(gate.TrustDomains[args[0]], args[1:]...)
+		case "bootstrap_credential":
+			var domain string
+			var fingerprint string
+			if !d.AllArgs(&domain, &fingerprint) {
+				return nil, d.ArgErr()
+			}
+			if gate.BootstrapCredentials == nil {
+				gate.BootstrapCredentials = make(map[string][]string)
+			}
+			gate.BootstrapCredentials[domain] = append(gate.BootstrapCredentials[domain], fingerprint)
 		default:
 			return nil, d.Errf("unrecognized %s option %q", moduleName, d.Val())
 		}
 	}
 
-	raw, err := json.Marshal(gate)
+	raw, err := json.Marshal(&gate)
 	if err != nil {
 		return nil, err
 	}

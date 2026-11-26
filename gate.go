@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -30,16 +31,18 @@ func init() {
 
 // Gate holds administrator settings shared by the registration handlers.
 type Gate struct {
-	AdminSocket    string                `json:"admin_socket"`
-	Database       string                `json:"database,omitempty"`
-	ManagedAnchor  string                `json:"managed_anchor"`
-	Namespace      string                `json:"namespace"`
-	TrustDomains   map[string][]string   `json:"trust_domains"`
-	UpstreamPolicy *UpstreamPolicyConfig `json:"upstream_policy,omitempty"`
+	AdminSocket          string                `json:"admin_socket"`
+	Database             string                `json:"database,omitempty"`
+	ManagedAnchor        string                `json:"managed_anchor"`
+	Namespace            string                `json:"namespace"`
+	TrustDomains         map[string][]string   `json:"trust_domains"`
+	BootstrapCredentials map[string][]string   `json:"bootstrap_credentials,omitempty"`
+	UpstreamPolicy       *UpstreamPolicyConfig `json:"upstream_policy,omitempty"`
 
-	domainsByCA    map[[sha256.Size]byte]string
-	store          *desiredStore
-	upstreamPolicy upstreamPolicy
+	domainsByCA          map[[sha256.Size]byte]string
+	bootstrapCredentials map[credentialKey]struct{}
+	store                atomic.Pointer[desiredStore]
+	upstreamPolicy       upstreamPolicy
 }
 
 func (*Gate) CaddyModule() caddy.ModuleInfo {
@@ -80,7 +83,12 @@ func (g *Gate) Provision(_ caddy.Context) error {
 			}
 		}
 	}
+	credentials, err := parseBootstrapCredentials(g.TrustDomains, g.BootstrapCredentials)
+	if err != nil {
+		return err
+	}
 	g.domainsByCA = domainsByCA
+	g.bootstrapCredentials = credentials
 	g.upstreamPolicy = policy
 	return nil
 }
@@ -136,17 +144,20 @@ func (g *Gate) Start() error {
 		_, err := desiredStores.Delete(scope.anchor)
 		return errors.Join(fmt.Errorf("stop Caddy before changing the database path or namespace for managed anchor %q", scope.anchor), err)
 	}
-	g.store = store
+	if err := store.bootstrapIdentity(g.TrustDomains, g.bootstrapCredentials); err != nil {
+		_, closeErr := desiredStores.Delete(scope.anchor)
+		return errors.Join(fmt.Errorf("provision registration credentials: %w", err), closeErr)
+	}
+	g.store.Store(store)
 	return nil
 }
 
 func (g *Gate) Stop() error {
-	if g.store == nil {
+	store := g.store.Swap(nil)
+	if store == nil {
 		return nil
 	}
-	anchor := g.store.scope.anchor
-	g.store = nil
-	_, err := desiredStores.Delete(anchor)
+	_, err := desiredStores.Delete(store.scope.anchor)
 	return err
 }
 
@@ -206,8 +217,12 @@ func (g *Gate) trustDomain(state *tls.ConnectionState) string {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
-	if h.gate.trustDomain(r.TLS) == "" {
-		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+	if _, err := h.gate.authenticate(r); err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, errUnauthenticated) {
+			status = http.StatusUnauthorized
+		}
+		http.Error(w, http.StatusText(status), status)
 		return nil
 	}
 	http.NotFound(w, r)

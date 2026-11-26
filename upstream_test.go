@@ -137,9 +137,14 @@ func TestUpstreamPeerRequiresVerifiedDirectTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	leaf := &x509.Certificate{Raw: []byte("test leaf"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	leaf := &x509.Certificate{Raw: []byte("test leaf"), RawSubjectPublicKeyInfo: []byte("test key"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
 	ca := &x509.Certificate{Raw: []byte("test CA")}
-	gate := Gate{upstreamPolicy: policy, domainsByCA: map[[sha256.Size]byte]string{sha256.Sum256(ca.Raw): "test"}}
+	key := credentialKey{domain: "test", spki: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
+	gate := Gate{
+		upstreamPolicy: policy, domainsByCA: map[[sha256.Size]byte]string{sha256.Sum256(ca.Raw): "test"},
+		TrustDomains: map[string][]string{"test": nil}, bootstrapCredentials: map[credentialKey]struct{}{key: {}},
+	}
+	identityTestStore(t, &gate)
 	req := httptest.NewRequest("PUT", "https://gate.example/api/v1/services/site", nil)
 	req.TLS = &tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf, ca}}}
 	req.RemoteAddr = "192.0.2.100:54321"

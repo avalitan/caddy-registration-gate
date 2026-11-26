@@ -162,8 +162,8 @@ var systemUpstreamResolver = &net.Resolver{PreferGo: true, StrictErrors: true}
 // resolveHTTPUpstream is the entry point for building an authorized HTTP route.
 // Call it again when generating a new revision from a hostname.
 func (g *Gate) resolveHTTPUpstream(r *http.Request, target upstreamTarget) (resolvedUpstream, error) {
-	if g.trustDomain(r.TLS) == "" {
-		return resolvedUpstream{}, fmt.Errorf("upstream selection requires verified client authentication")
+	if _, err := g.authenticate(r); err != nil {
+		return resolvedUpstream{}, err
 	}
 	return g.upstreamPolicy.resolve(r.Context(), target, systemUpstreamResolver)
 }
