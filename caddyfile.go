@@ -50,6 +50,19 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, err
 			}
 			gate.UpstreamPolicy = policy
+		case "authorization":
+			if d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			for depth := d.Nesting(); d.NextBlock(depth); {
+				rule := AuthorizationRule{Effect: d.Val()}
+				var capability string
+				if !d.AllArgs(&rule.TrustDomain, &capability, &rule.Resource) {
+					return nil, d.ArgErr()
+				}
+				rule.Capability = permission(capability)
+				gate.Authorization = append(gate.Authorization, rule)
+			}
 		case "trust_domain":
 			args := d.RemainingArgs()
 			if len(args) < 2 {

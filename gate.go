@@ -38,11 +38,13 @@ type Gate struct {
 	TrustDomains         map[string][]string   `json:"trust_domains"`
 	BootstrapCredentials map[string][]string   `json:"bootstrap_credentials,omitempty"`
 	UpstreamPolicy       *UpstreamPolicyConfig `json:"upstream_policy,omitempty"`
+	Authorization        []AuthorizationRule   `json:"authorization,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
 	store                atomic.Pointer[desiredStore]
 	upstreamPolicy       upstreamPolicy
+	authorization        authorizationPolicy
 }
 
 func (*Gate) CaddyModule() caddy.ModuleInfo {
@@ -87,9 +89,14 @@ func (g *Gate) Provision(_ caddy.Context) error {
 	if err != nil {
 		return err
 	}
+	authorization, err := compileAuthorization(g.TrustDomains, g.Authorization)
+	if err != nil {
+		return fmt.Errorf("authorization: %w", err)
+	}
 	g.domainsByCA = domainsByCA
 	g.bootstrapCredentials = credentials
 	g.upstreamPolicy = policy
+	g.authorization = authorization
 	return nil
 }
 

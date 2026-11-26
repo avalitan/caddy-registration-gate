@@ -27,8 +27,8 @@ func TestPrincipalFollowsVerifiedSPKIWithinTrustDomain(t *testing.T) {
 	}
 	grant := &url.URL{Scheme: "urn", Opaque: "test:grant"}
 	initial := identityTestRequest(t, ca1, signingKey1, publicKey, 2, grant)
-	renewed := identityTestRequest(t, ca2, signingKey2, publicKey, 3, nil)
-	otherDomain := identityTestRequest(t, ca3, signingKey3, publicKey, 4, nil)
+	renewed := identityTestRequest(t, ca2, signingKey2, publicKey, 3)
+	otherDomain := identityTestRequest(t, ca3, signingKey3, publicKey, 4)
 	otherKey, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -117,15 +117,12 @@ func identityTestCA(t *testing.T, name string) (*x509.Certificate, ed25519.Priva
 	return identityTestCertificate(t, ca, ca, pub, key), key
 }
 
-func identityTestRequest(t *testing.T, ca *x509.Certificate, signingKey ed25519.PrivateKey, key ed25519.PublicKey, serial int64, uri *url.URL) *http.Request {
+func identityTestRequest(t *testing.T, ca *x509.Certificate, signingKey ed25519.PrivateKey, key ed25519.PublicKey, serial int64, uris ...*url.URL) *http.Request {
 	t.Helper()
 	leaf := &x509.Certificate{
 		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "same client name"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	if uri != nil {
-		leaf.URIs = []*url.URL{uri}
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, URIs: uris,
 	}
 	cert := identityTestCertificate(t, leaf, ca, key, signingKey)
 	roots := x509.NewCertPool()
