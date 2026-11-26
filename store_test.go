@@ -115,6 +115,40 @@ func TestDesiredStoreRejectsIncompatibleDatabases(t *testing.T) {
 	}
 }
 
+func TestDesiredStoreMigratesTheHTTPJournal(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous.db")
+	if err := ensureStoreFile(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range storeMigrations[:2] {
+		execStoreSQL(t, ctx, db, migration)
+	}
+	execStoreSQL(t, ctx, db, `
+		PRAGMA application_id = 0x43524547;
+		PRAGMA user_version = 2;
+		INSERT INTO store_scope VALUES (1, 'managed', 'test');
+		INSERT INTO http_operations VALUES (1, 'website', 'put', 0, 'old', 'new', 'applied', 100);
+		INSERT INTO http_operations VALUES (2, 'website', 'put', 1, 'new', 'pending', 'pending', 200);
+	`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openDesiredStore(path, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Destruct()
+	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM http_operations", 2)
+	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM http_operations WHERE status = 'pending'", 1)
+	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM config_snapshots", 0)
+	assertStoreValue(t, ctx, store.db, "PRAGMA user_version", len(storeMigrations))
+}
+
 func execStoreSQL(t *testing.T, ctx context.Context, db *sql.DB, statement string) {
 	t.Helper()
 	if _, err := db.ExecContext(ctx, statement); err != nil {

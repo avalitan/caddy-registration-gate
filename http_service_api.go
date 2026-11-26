@@ -116,7 +116,7 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 		if status < 200 || status >= 300 {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := confirmHTTPChange(ctx, store, svc, "failed"); err != nil {
+			if err := h.gate.confirmHTTPChange(ctx, store, svc, "failed"); err != nil {
 				return writePending(w, svc)
 			}
 			return apiUnavailable()
@@ -124,7 +124,7 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := confirmHTTPChange(ctx, store, svc, "applied"); err != nil {
+	if err := h.gate.confirmHTTPChange(ctx, store, svc, "applied"); err != nil {
 		return writePending(w, svc)
 	}
 	if svc.deleting {

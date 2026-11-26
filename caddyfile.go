@@ -2,6 +2,7 @@ package registrationgate
 
 import (
 	"encoding/json"
+	"strconv"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -33,6 +34,16 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 			if gate.Database != "" || !d.AllArgs(&gate.Database) {
 				return nil, d.ArgErr()
 			}
+		case "snapshot_retention":
+			var value string
+			if gate.SnapshotRetention != 0 || !d.AllArgs(&value) {
+				return nil, d.ArgErr()
+			}
+			limit, err := strconv.Atoi(value)
+			if err != nil || limit < 1 {
+				return nil, d.Errf("snapshot_retention must be a positive integer")
+			}
+			gate.SnapshotRetention = limit
 		case "managed_anchor":
 			if gate.ManagedAnchor != "" || !d.AllArgs(&gate.ManagedAnchor) {
 				return nil, d.ArgErr()

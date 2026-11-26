@@ -42,6 +42,7 @@ type Gate struct {
 	UpstreamPolicy       *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization        []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration     *HTTPRegistrationConfig `json:"http_registration,omitempty"`
+	SnapshotRetention    int                     `json:"snapshot_retention,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
@@ -56,6 +57,9 @@ func (*Gate) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *Gate) Provision(_ caddy.Context) error {
+	if g.SnapshotRetention < 0 {
+		return fmt.Errorf("snapshot_retention must be positive when set")
+	}
 	if g.Database == "" {
 		g.Database = filepath.Join(caddy.AppDataDir(), "registration-gate", "registrations.db")
 	}

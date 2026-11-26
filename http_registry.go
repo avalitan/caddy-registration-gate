@@ -81,40 +81,45 @@ func lastHTTPOperation(ctx context.Context, query registryQuery) (httpOperation,
 	return op, err
 }
 
-func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHTTPView) ([]any, error) {
+func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHTTPView) ([]any, []normalizedHTTPRegistration, error) {
 	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE r.name IS NOT NULL AND r.deleting = 0 ORDER BY s.name`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	routes := make([]any, 0)
+	input := make([]normalizedHTTPRegistration, 0)
 	hostnames := make(map[string]bool)
 	for rows.Next() {
 		s, err := readHTTPService(rows)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		id, host := serviceRouteNames(g.Namespace, s.name, g.HTTPRegistration.Domain)
 		if s.hostname != host || s.listener != g.HTTPRegistration.Listener || s.kind != "http" || s.mode != "independent" ||
 			!configName.MatchString(s.name) || canonicalHostname(host) != host || hostnames[host] || view.conflicts(id, host) {
-			return nil, errManagedConflict
+			return nil, nil, errManagedConflict
 		}
 		hostnames[host] = true
 		upstream, err := g.upstreamPolicy.pinnedHTTPUpstream(s)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var handler map[string]any
 		raw := caddyconfig.JSONModuleObject(upstream.proxyHandler(), "handler", "reverse_proxy", nil)
 		if err := json.Unmarshal(raw, &handler); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		routes = append(routes, map[string]any{
 			"@id": id, "match": []any{map[string]any{"host": []any{host}}},
 			"handle": []any{handler}, "terminal": true,
 		})
+		input = append(input, normalizedHTTPRegistration{
+			Name: s.name, Owner: s.owner, Listener: s.listener, Hostname: s.hostname, Revision: s.revision,
+			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Dials: json.RawMessage(s.dials),
+		})
 	}
-	return routes, rows.Err()
+	return routes, input, rows.Err()
 }
 
 func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, error) {
@@ -175,7 +180,7 @@ func (s httpService) save(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func confirmHTTPChange(ctx context.Context, store *desiredStore, svc httpService, status string) error {
+func (g *Gate) confirmHTTPChange(ctx context.Context, store *desiredStore, svc httpService, status string) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -188,6 +193,9 @@ func confirmHTTPChange(ctx context.Context, store *desiredStore, svc httpService
 		if _, err := tx.ExecContext(ctx, "DELETE FROM services WHERE name = ? AND revision = ?", svc.name, svc.revision); err != nil {
 			return err
 		}
+	}
+	if err := pruneSnapshots(ctx, tx, g.snapshotRetention()); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -318,7 +326,8 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 			return prepared, apiUnavailable()
 		}
 	}
-	prepared.routes, err = h.gate.renderHTTPRoutes(ctx, tx, view)
+	var normalized []normalizedHTTPRegistration
+	prepared.routes, normalized, err = h.gate.renderHTTPRoutes(ctx, tx, view)
 	if errors.Is(err, errManagedConflict) {
 		return prepared, managedConflict()
 	}
@@ -336,6 +345,12 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 		return prepared, managedConflict()
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE http_operations SET desired_hash = ?, status = 'pending' WHERE id = ?", prepared.desired, op.id); err != nil {
+		return prepared, apiUnavailable()
+	}
+	if err := saveHTTPSnapshot(ctx, tx, op.id, normalized, prepared.routes, prepared.desired); err != nil {
+		return prepared, apiUnavailable()
+	}
+	if err := pruneSnapshots(ctx, tx, h.gate.snapshotRetention()); err != nil {
 		return prepared, apiUnavailable()
 	}
 	if err := tx.Commit(); err != nil {

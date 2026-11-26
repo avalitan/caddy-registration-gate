@@ -129,6 +129,30 @@ CREATE TABLE http_operations (
     status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'failed')),
     created_at INTEGER NOT NULL
 ) STRICT;
+`, `
+CREATE INDEX http_operations_by_status ON http_operations(status, id);
+
+-- The journal outlives snapshot retention and owns apply outcomes and
+-- revision IDs. Parent links remain meaningful after their payload is pruned.
+CREATE TABLE config_snapshots (
+    revision INTEGER PRIMARY KEY REFERENCES http_operations(id),
+    parent_revision INTEGER REFERENCES http_operations(id) CHECK (parent_revision < revision),
+    generator_version INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    normalized_input TEXT NOT NULL CHECK (json_valid(normalized_input)),
+    generated_config TEXT NOT NULL CHECK (json_valid(generated_config)),
+    digest TEXT NOT NULL,
+    generated_at INTEGER NOT NULL
+) STRICT;
+
+-- Recovery work can pin any of its dependencies until it finishes.
+CREATE TABLE config_snapshot_pins (
+    kind TEXT NOT NULL CHECK (kind IN ('rollback', 'reconcile')),
+    work_id TEXT NOT NULL,
+    revision INTEGER NOT NULL REFERENCES config_snapshots(revision) ON DELETE RESTRICT,
+    PRIMARY KEY (kind, work_id, revision)
+) STRICT;
+CREATE INDEX config_snapshot_pins_by_revision ON config_snapshot_pins(revision);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {
