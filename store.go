@@ -28,12 +28,12 @@ type storeScope struct {
 }
 
 type desiredStore struct {
-	path               string
-	scope              storeScope
-	db                 *sql.DB
-	lock               *flock.Flock
-	httpMu             sync.Mutex
-	lastBackendCleanup time.Time // guarded by httpMu
+	path             string
+	scope            storeScope
+	db               *sql.DB
+	lock             *flock.Flock
+	httpMu           sync.Mutex
+	lastLeaseCleanup time.Time // guarded by httpMu
 }
 
 func prepareStorePath(path string) (string, error) {

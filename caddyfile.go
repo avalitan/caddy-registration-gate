@@ -72,6 +72,11 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 			}
 			duration := caddy.Duration(interval)
 			gate.BackendCleanupInterval = &duration
+		case "lease_cap_to_certificate":
+			if d.NextArg() || gate.LeaseCapToCertificate {
+				return nil, d.ArgErr()
+			}
+			gate.LeaseCapToCertificate = true
 		case "managed_anchor":
 			if gate.ManagedAnchor != "" || !d.AllArgs(&gate.ManagedAnchor) {
 				return nil, d.ArgErr()

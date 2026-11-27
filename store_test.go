@@ -134,6 +134,10 @@ func TestDesiredStoreMigratesTheHTTPJournal(t *testing.T) {
 		INSERT INTO store_scope VALUES (1, 'managed', 'test');
 		INSERT INTO http_operations VALUES (1, 'website', 'put', 0, 'old', 'new', 'applied', 100);
 		INSERT INTO http_operations VALUES (2, 'website', 'put', 1, 'new', 'pending', 'pending', 200);
+		INSERT INTO principals VALUES ('owner', 'active', 100, NULL);
+		INSERT INTO services(name, owner_principal_id, service_type, mode, listener_name, revision)
+		VALUES ('website', 'owner', 'http', 'independent', 'web', 2);
+		INSERT INTO http_registrations VALUES ('website', 'explicit', '192.0.2.20', 8080, 'http', '["192.0.2.20:8080"]', 0);
 	`)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -146,6 +150,7 @@ func TestDesiredStoreMigratesTheHTTPJournal(t *testing.T) {
 	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM http_operations", 2)
 	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM http_operations WHERE status = 'pending'", 1)
 	assertStoreValue(t, ctx, store.db, "SELECT count(*) FROM config_snapshots", 0)
+	assertStoreValue(t, ctx, store.db, "SELECT expires_at - last_heartbeat_at FROM lease_diagnostics WHERE service_name = 'website'", 86400)
 	assertStoreValue(t, ctx, store.db, "PRAGMA user_version", len(storeMigrations))
 }
 

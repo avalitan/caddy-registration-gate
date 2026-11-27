@@ -173,6 +173,20 @@ CREATE TABLE shared_http_backends (
     FOREIGN KEY (service_name, instance_name)
         REFERENCES backends(service_name, instance_name) ON DELETE CASCADE
 ) STRICT;
+`, `
+CREATE TABLE http_operation_resources (
+    operation_id INTEGER NOT NULL REFERENCES http_operations(id),
+    service_name TEXT NOT NULL,
+    previous_revision INTEGER NOT NULL REFERENCES http_operations(id),
+    PRIMARY KEY (operation_id, service_name)
+) STRICT;
+
+-- Give existing independent registrations a first lease during upgrade.
+INSERT INTO leases (service_name, backend_name, renewer_principal_id, expires_at, last_heartbeat_at, policy)
+SELECT s.name, NULL, s.owner_principal_id, unixepoch() + 86400, unixepoch(), 'default'
+FROM services s JOIN http_registrations r ON r.name = s.name
+WHERE r.deleting = 0 AND s.mode = 'independent'
+ON CONFLICT (service_name) WHERE backend_name IS NULL DO NOTHING;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

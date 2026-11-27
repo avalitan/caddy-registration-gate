@@ -77,13 +77,17 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	}
 	var allow string
 	switch {
-	case path == "/api/v1/me", path == "/api/v1/services":
+	case path == "/api/v1/me", path == "/api/v1/services", path == "/api/v1/leases":
 		if r.Method != http.MethodGet {
 			allow = http.MethodGet
 		}
-	case path == "/api/v1/validate":
+	case path == "/api/v1/validate", path == "/api/v1/heartbeat":
 		if r.Method != http.MethodPost {
 			allow = http.MethodPost
+		}
+	case path == "/api/v1/registration":
+		if r.Method != http.MethodDelete {
+			allow = http.MethodDelete
 		}
 	case named:
 		if r.Method != http.MethodGet && r.Method != http.MethodPut && r.Method != http.MethodDelete {
@@ -104,6 +108,8 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 		case "/api/v1/me":
 			h.writeIdentity(w, identity)
 			return nil
+		case "/api/v1/leases":
+			return h.serveHTTPLeases(w, r, identity)
 		case "/api/v1/services":
 			return h.listHTTPServices(w, r, identity)
 		default:
@@ -116,6 +122,12 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	if !h.gate.validationLimit.Allow() {
 		w.Header().Set("Retry-After", "1")
 		return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many registration requests"}
+	}
+	if path == "/api/v1/heartbeat" {
+		return h.serveHTTPLeases(w, r, identity)
+	}
+	if path == "/api/v1/registration" {
+		return h.unregisterHTTPLeases(w, r, identity)
 	}
 	if path == "/api/v1/validate" {
 		return h.validate(w, r, identity)

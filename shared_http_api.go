@@ -342,7 +342,7 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 		}
 		if !create && b.Host == candidate.host && b.Source == candidate.source && b.Port == candidate.port &&
 			string(b.Dials) == candidate.dials && b.MaxRequests == input.maxRequests {
-			if err := renewHTTPBackend(ctx, tx, s.name, b, time.Now()); err != nil || tx.Commit() != nil {
+			if err := g.renewHTTPLease(ctx, tx, leaseResource{Service: s.name, Backend: b.Name}, identity, time.Now()); err != nil || tx.Commit() != nil {
 				return change, b, apiUnavailable()
 			}
 			return preparedHTTPChange{service: s, noop: true}, b, nil
@@ -368,6 +368,9 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 	b.Revision = op.id
 	if !input.deleting {
 		if err := saveSharedBackend(ctx, tx, s.name, b); err != nil {
+			return change, b, apiUnavailable()
+		}
+		if err := g.renewHTTPLease(ctx, tx, leaseResource{Service: s.name, Backend: b.Name}, identity, time.Now()); err != nil {
 			return change, b, apiUnavailable()
 		}
 	}
@@ -428,15 +431,5 @@ func saveSharedBackend(ctx context.Context, tx *sql.Tx, service string, b normal
 	if _, err := tx.ExecContext(ctx, "UPDATE shared_http_services SET delete_when_empty = 0 WHERE name = ? AND delete_when_empty = 1", service); err != nil {
 		return err
 	}
-	return renewHTTPBackend(ctx, tx, service, b, time.Now())
-}
-
-const defaultHTTPBackendTTL = 24 * time.Hour
-
-func renewHTTPBackend(ctx context.Context, tx *sql.Tx, service string, b normalizedHTTPBackend, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO leases (service_name, backend_name, renewer_principal_id, expires_at, last_heartbeat_at, policy)
-		VALUES (?, ?, ?, ?, ?, 'default') ON CONFLICT (service_name, backend_name) WHERE backend_name IS NOT NULL DO UPDATE
-		SET expires_at = excluded.expires_at, last_heartbeat_at = excluded.last_heartbeat_at`,
-		service, b.Name, b.Owner, now.Add(defaultHTTPBackendTTL).Unix(), now.Unix())
-	return err
+	return nil
 }

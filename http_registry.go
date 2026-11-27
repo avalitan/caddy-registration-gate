@@ -30,7 +30,7 @@ const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, 
 	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0)
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 	LEFT JOIN shared_http_services sh ON sh.name = s.name
-	LEFT JOIN http_operations o ON o.id = s.revision AND o.name = s.name`
+	LEFT JOIN http_operations o ON o.id = s.revision AND (o.name = s.name OR o.name = '')`
 
 type rowScanner interface{ Scan(...any) error }
 
@@ -246,8 +246,10 @@ func (g *Gate) confirmHTTPChange(ctx context.Context, store *desiredStore, svc h
 	if _, err := tx.ExecContext(ctx, "UPDATE http_operations SET status = ? WHERE id = ?", status, svc.revision); err != nil {
 		return err
 	}
-	if svc.deleting && status == "applied" {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM services WHERE name = ? AND revision = ?", svc.name, svc.revision); err != nil {
+	if status == "applied" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM services WHERE revision = ? AND (
+			name IN (SELECT name FROM http_registrations WHERE deleting = 1)
+			OR name IN (SELECT name FROM shared_http_services WHERE deleting = 1))`, svc.revision); err != nil {
 			return err
 		}
 	}
@@ -358,6 +360,9 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 			if previous.status != "applied" {
 				return prepared, apiUnavailable()
 			}
+			if err := h.gate.renewHTTPLease(ctx, tx, leaseResource{Service: name}, identity, time.Now()); err != nil || tx.Commit() != nil {
+				return prepared, apiUnavailable()
+			}
 			prepared.noop = true
 			return prepared, nil
 		}
@@ -371,6 +376,11 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 
 		prepared.service.revision, prepared.service.status = op.id, "pending"
 		if err := prepared.service.save(ctx, tx); err != nil {
+			return prepared, apiUnavailable()
+		}
+	}
+	if action == "put" {
+		if err := h.gate.renewHTTPLease(ctx, tx, leaseResource{Service: name}, identity, time.Now()); err != nil {
 			return prepared, apiUnavailable()
 		}
 	}

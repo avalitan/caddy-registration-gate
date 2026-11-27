@@ -70,7 +70,7 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	}
 
 	if op.id != 0 && op.status == "applied" && view.activeHash == op.desired {
-		return g.expireHTTPBackends(ctx, store, client, view, time.Now())
+		return g.expireHTTPLeases(ctx, store, client, view, time.Now())
 	}
 	if op.id == 0 {
 		emptyHash, _ := managedRoutesHash([]any{})
@@ -83,9 +83,20 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	var svc httpService
 	unresolved := op.status != "applied"
 	if unresolved {
-		svc, err = readHTTPService(store.db.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", op.name))
-		if err != nil || svc.revision != op.id || svc.deleting != (op.action == "delete") {
-			return fmt.Errorf("operation %d has no matching desired service", op.id)
+		if op.name == "" {
+			var count, matching int
+			err := store.db.QueryRowContext(ctx, `SELECT count(*), count(s.name) FROM http_operation_resources r
+				LEFT JOIN services s ON s.name = r.service_name AND s.revision = r.operation_id
+				WHERE r.operation_id = ?`, op.id).Scan(&count, &matching)
+			if err != nil || count == 0 || matching != count {
+				return fmt.Errorf("operation %d has incomplete lifecycle targets", op.id)
+			}
+			svc.revision = op.id
+		} else {
+			svc, err = readHTTPService(store.db.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", op.name))
+			if err != nil || svc.revision != op.id || svc.deleting != (op.action == "delete") {
+				return fmt.Errorf("operation %d has no matching desired service", op.id)
+			}
 		}
 	}
 
@@ -124,8 +135,8 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 			return errors.Join(err, confirmErr)
 		}
 	}
-	if op.expiresBackends {
-		// An older snapshot can contain the backend this revision expired.
+	if op.name == "" || op.expiresBackends {
+		// An older snapshot can contain a route or backend this revision withdrew.
 		return err
 	}
 

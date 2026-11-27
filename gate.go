@@ -47,6 +47,7 @@ type Gate struct {
 	ReconcileInterval      caddy.Duration          `json:"reconcile_interval,omitempty"`
 	SharedHTTPTemplates    []string                `json:"shared_http_templates,omitempty"`
 	BackendCleanupInterval *caddy.Duration         `json:"backend_cleanup_interval,omitempty"`
+	LeaseCapToCertificate  bool                    `json:"lease_cap_to_certificate,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}

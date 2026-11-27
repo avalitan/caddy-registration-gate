@@ -66,6 +66,8 @@ func pruneSnapshots(ctx context.Context, tx *sql.Tx, limit int) error {
 		WITH unresolved(revision) AS (
 			SELECT id FROM http_operations WHERE status IN ('pending', 'failed')
 			UNION SELECT previous_revision FROM http_operations WHERE status IN ('pending', 'failed')
+			UNION SELECT r.previous_revision FROM http_operation_resources r
+				JOIN http_operations o ON o.id = r.operation_id WHERE o.status IN ('pending', 'failed')
 			UNION SELECT s.parent_revision FROM config_snapshots s
 				JOIN http_operations o ON o.id = s.revision
 				WHERE o.status IN ('pending', 'failed') AND s.parent_revision IS NOT NULL
