@@ -13,7 +13,7 @@ func (h *Handler) listHTTPServices(w http.ResponseWriter, r *http.Request, ident
 	if store == nil {
 		return apiUnavailable()
 	}
-	rows, err := store.db.QueryContext(r.Context(), httpServiceSelect+` WHERE r.name IS NOT NULL ORDER BY s.name`)
+	rows, err := store.db.QueryContext(r.Context(), httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL) ORDER BY s.name`)
 	if err != nil {
 		return apiUnavailable()
 	}
@@ -49,7 +49,7 @@ func (h *Handler) getHTTPService(w http.ResponseWriter, r *http.Request, identit
 	if err != nil {
 		return apiUnavailable()
 	}
-	if s.source == "" || !h.gate.authorization.allows(identity, serviceRead, s.access()) {
+	if (s.source == "" && s.template == "") || !h.gate.authorization.allows(identity, serviceRead, s.access()) {
 		return apiNotFound()
 	}
 	w.Header().Set("ETag", revisionETag(s.revision))
@@ -63,6 +63,8 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 		return problem
 	}
 	var input upstreamTarget
+	var settings sharedServiceSettings
+	var shared bool
 	action := "delete"
 	if r.Method == http.MethodPut {
 		action = "put"
@@ -70,7 +72,12 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 		if problem != nil {
 			return problem
 		}
-		input, problem = serviceInput(body)
+		shared = body["mode"] == "shared"
+		if shared {
+			settings, problem = sharedServiceInput(body)
+		} else {
+			input, problem = serviceInput(body)
+		}
 		if problem != nil {
 			return problem
 		}
@@ -92,7 +99,17 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 	if err != nil {
 		return apiUnavailable()
 	}
-	change, problem := h.prepareHTTPChange(r, identity, store, view, name, action, condition, input)
+	if action == "delete" {
+		if err := store.db.QueryRowContext(r.Context(), "SELECT EXISTS (SELECT 1 FROM shared_http_services WHERE name = ?)", name).Scan(&shared); err != nil {
+			return apiUnavailable()
+		}
+	}
+	var change preparedHTTPChange
+	if shared {
+		change, problem = h.gate.prepareSharedHTTPService(r.Context(), identity, store, view, name, action, condition, settings)
+	} else {
+		change, problem = h.prepareHTTPChange(r, identity, store, view, name, action, condition, input)
+	}
 	if problem != nil {
 		return problem
 	}
@@ -103,28 +120,11 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 		return nil
 	}
 
-	// A Caddy reload starts a new Gate and stops this instance. The SQL
-	// transaction must be committed before contacting the Admin API.
-	if h.gate.store.Load() != store {
-		return writePending(w, svc)
+	applied, problem := h.gate.applyHTTPChange(r.Context(), store, client, view, change)
+	if problem != nil {
+		return problem
 	}
-	if view.activeHash != change.desired {
-		status, err := view.apply(r.Context(), client, change.routes)
-		if err != nil {
-			return writePending(w, svc)
-		}
-		if status < 200 || status >= 300 {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := h.gate.confirmHTTPChange(ctx, store, svc, "failed"); err != nil {
-				return writePending(w, svc)
-			}
-			return apiUnavailable()
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := h.gate.confirmHTTPChange(ctx, store, svc, "applied"); err != nil {
+	if !applied {
 		return writePending(w, svc)
 	}
 	if svc.deleting {
@@ -136,10 +136,35 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 	status := http.StatusOK
 	if change.created {
 		status = http.StatusCreated
-		w.Header().Set("Location", "/api/v1/services/"+svc.name)
+		w.Header().Set("Location", "/api/v1/services/"+name)
 	}
 	writeAPIJSON(w, status, svc.response())
 	return nil
+}
+
+func (g *Gate) applyHTTPChange(ctx context.Context, store *desiredStore, client *http.Client, view *managedHTTPView, change preparedHTTPChange) (bool, *apiProblem) {
+	// The SQL transaction commits before this PATCH, which can reload Caddy
+	// and stop the current Gate while the operation is still in flight.
+	if g.store.Load() != store {
+		return false, nil
+	}
+	if view.activeHash != change.desired {
+		status, err := view.apply(ctx, client, change.routes)
+		if err != nil || status == http.StatusPreconditionFailed {
+			return false, nil
+		}
+		if status < 200 || status >= 300 {
+			ack, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := g.confirmHTTPChange(ack, store, change.service, "failed"); err != nil {
+				return false, nil
+			}
+			return false, apiUnavailable()
+		}
+	}
+	ack, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return g.confirmHTTPChange(ack, store, change.service, "applied") == nil, nil
 }
 
 func writePending(w http.ResponseWriter, svc httpService) *apiProblem {

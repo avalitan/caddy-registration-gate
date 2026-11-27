@@ -16,16 +16,20 @@ const (
 // Keep this an explicit projection of the fields needed to reconstruct the
 // HTTP registrations. Request headers, credentials and policy are outside it.
 type normalizedHTTPRegistration struct {
-	Name     string          `json:"name"`
-	Owner    string          `json:"owner"`
-	Listener string          `json:"listener"`
-	Hostname string          `json:"hostname"`
-	Revision int64           `json:"revision"`
-	Source   string          `json:"source"`
-	Host     string          `json:"host"`
-	Port     int             `json:"port"`
-	Protocol string          `json:"protocol"`
-	Dials    json.RawMessage `json:"dials"`
+	Name        string                  `json:"name"`
+	Owner       string                  `json:"owner"`
+	Listener    string                  `json:"listener"`
+	Hostname    string                  `json:"hostname"`
+	Revision    int64                   `json:"revision"`
+	Source      string                  `json:"source"`
+	Host        string                  `json:"host"`
+	Port        int                     `json:"port"`
+	Protocol    string                  `json:"protocol"`
+	Dials       json.RawMessage         `json:"dials,omitempty"`
+	Mode        string                  `json:"mode,omitempty"`
+	Template    string                  `json:"template,omitempty"`
+	EmptyPolicy string                  `json:"empty_policy,omitempty"`
+	Backends    []normalizedHTTPBackend `json:"backends,omitempty"`
 }
 
 func (g *Gate) snapshotRetention() int {

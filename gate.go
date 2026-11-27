@@ -34,17 +34,19 @@ func init() {
 
 // Gate holds administrator settings shared by the registration handlers.
 type Gate struct {
-	AdminSocket          string                  `json:"admin_socket"`
-	Database             string                  `json:"database,omitempty"`
-	ManagedAnchor        string                  `json:"managed_anchor"`
-	Namespace            string                  `json:"namespace"`
-	TrustDomains         map[string][]string     `json:"trust_domains"`
-	BootstrapCredentials map[string][]string     `json:"bootstrap_credentials,omitempty"`
-	UpstreamPolicy       *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
-	Authorization        []AuthorizationRule     `json:"authorization,omitempty"`
-	HTTPRegistration     *HTTPRegistrationConfig `json:"http_registration,omitempty"`
-	SnapshotRetention    int                     `json:"snapshot_retention,omitempty"`
-	ReconcileInterval    caddy.Duration          `json:"reconcile_interval,omitempty"`
+	AdminSocket            string                  `json:"admin_socket"`
+	Database               string                  `json:"database,omitempty"`
+	ManagedAnchor          string                  `json:"managed_anchor"`
+	Namespace              string                  `json:"namespace"`
+	TrustDomains           map[string][]string     `json:"trust_domains"`
+	BootstrapCredentials   map[string][]string     `json:"bootstrap_credentials,omitempty"`
+	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
+	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
+	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`
+	SnapshotRetention      int                     `json:"snapshot_retention,omitempty"`
+	ReconcileInterval      caddy.Duration          `json:"reconcile_interval,omitempty"`
+	SharedHTTPTemplates    []string                `json:"shared_http_templates,omitempty"`
+	BackendCleanupInterval *caddy.Duration         `json:"backend_cleanup_interval,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
@@ -63,6 +65,14 @@ func (*Gate) CaddyModule() caddy.ModuleInfo {
 func (g *Gate) Provision(ctx caddy.Context) error {
 	if g.ReconcileInterval < 0 {
 		return fmt.Errorf("reconcile_interval must be positive when set")
+	}
+	if g.BackendCleanupInterval != nil && *g.BackendCleanupInterval < 0 {
+		return fmt.Errorf("backend_cleanup_interval must be nonnegative")
+	}
+	for _, name := range g.SharedHTTPTemplates {
+		if _, ok := sharedHTTPTemplates[name]; !ok {
+			return fmt.Errorf("unknown shared HTTP template %q", name)
+		}
 	}
 	if g.SnapshotRetention < 0 {
 		return fmt.Errorf("snapshot_retention must be positive when set")

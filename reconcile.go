@@ -70,7 +70,7 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	}
 
 	if op.id != 0 && op.status == "applied" && view.activeHash == op.desired {
-		return nil
+		return g.expireHTTPBackends(ctx, store, client, view, time.Now())
 	}
 	if op.id == 0 {
 		emptyHash, _ := managedRoutesHash([]any{})
@@ -123,6 +123,10 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 		if confirmErr := g.confirmHTTPChange(ctx, store, svc, "failed"); confirmErr != nil {
 			return errors.Join(err, confirmErr)
 		}
+	}
+	if op.expiresBackends {
+		// An older snapshot can contain the backend this revision expired.
+		return err
 	}
 
 	// Compare against a fresh document after rejection. Caddy normally keeps
@@ -218,17 +222,9 @@ func (g *Gate) loadRecoveryRoutes(ctx context.Context, db *sql.DB, view *managed
 	if err := json.Unmarshal([]byte(input), &registrations); err != nil {
 		return nil, fmt.Errorf("decode recovery snapshot: %w", err)
 	}
-	routes := make([]any, 0, len(registrations))
-	for _, registration := range registrations {
-		route, err := g.renderHTTPRoute(httpService{
-			name: registration.Name, kind: "http", mode: "independent", listener: registration.Listener,
-			hostname: registration.Hostname, source: registration.Source, host: registration.Host,
-			port: registration.Port, protocol: registration.Protocol, dials: string(registration.Dials),
-		}, view)
-		if err != nil {
-			return nil, err
-		}
-		routes = append(routes, route)
+	routes, err := g.renderHTTPRegistrations(registrations, view)
+	if err != nil {
+		return nil, err
 	}
 	actual, err := managedRoutesHash(routes)
 	if err != nil {

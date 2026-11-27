@@ -153,6 +153,26 @@ CREATE TABLE config_snapshot_pins (
     PRIMARY KEY (kind, work_id, revision)
 ) STRICT;
 CREATE INDEX config_snapshot_pins_by_revision ON config_snapshot_pins(revision);
+`, `
+ALTER TABLE http_operations ADD COLUMN expires_backends INTEGER NOT NULL DEFAULT 0 CHECK (expires_backends IN (0, 1));
+
+CREATE TABLE shared_http_services (
+    name TEXT PRIMARY KEY REFERENCES services(name) ON DELETE CASCADE,
+    template TEXT NOT NULL,
+    deleting INTEGER NOT NULL DEFAULT 0 CHECK (deleting IN (0, 1)),
+    delete_when_empty INTEGER NOT NULL DEFAULT 0 CHECK (delete_when_empty IN (0, 1))
+) STRICT;
+
+CREATE TABLE shared_http_backends (
+    service_name TEXT NOT NULL,
+    instance_name TEXT NOT NULL,
+    revision INTEGER NOT NULL REFERENCES http_operations(id),
+    dials TEXT NOT NULL CHECK (json_valid(dials)),
+    max_requests INTEGER NOT NULL CHECK (max_requests BETWEEN 0 AND 10000),
+    PRIMARY KEY (service_name, instance_name),
+    FOREIGN KEY (service_name, instance_name)
+        REFERENCES backends(service_name, instance_name) ON DELETE CASCADE
+) STRICT;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

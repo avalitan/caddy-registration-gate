@@ -20,13 +20,16 @@ type httpService struct {
 	revision                                    int64
 	source, host, protocol, dials, status       string
 	port                                        int
-	deleting                                    bool
+	deleting, deleteWhenEmpty                   bool
+	template, emptyPolicy                       string
 }
 
 const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, s.mode, s.listener_name,
 	COALESCE(s.hostname, ''), s.revision, COALESCE(r.source, ''), COALESCE(r.host, ''),
-	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(o.status, ''), COALESCE(r.port, 0), COALESCE(r.deleting, 0)
+	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
+	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0)
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
+	LEFT JOIN shared_http_services sh ON sh.name = s.name
 	LEFT JOIN http_operations o ON o.id = s.revision AND o.name = s.name`
 
 type rowScanner interface{ Scan(...any) error }
@@ -34,7 +37,7 @@ type rowScanner interface{ Scan(...any) error }
 func readHTTPService(row rowScanner) (httpService, error) {
 	var s httpService
 	err := row.Scan(&s.name, &s.owner, &s.kind, &s.mode, &s.listener, &s.hostname, &s.revision,
-		&s.source, &s.host, &s.protocol, &s.dials, &s.status, &s.port, &s.deleting)
+		&s.source, &s.host, &s.protocol, &s.dials, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty)
 	return s, err
 }
 
@@ -47,34 +50,44 @@ func (s httpService) access() resourceAccess {
 }
 
 type serviceResponse struct {
-	Name     string `json:"name"`
-	Hostname string `json:"hostname"`
-	Revision int64  `json:"revision"`
-	Status   string `json:"status"`
-	Deleting bool   `json:"deleting,omitempty"`
-	Upstream struct {
-		Source   string `json:"source"`
-		Host     string `json:"host"`
-		Port     int    `json:"port"`
-		Protocol string `json:"protocol"`
-	} `json:"upstream"`
+	Name        string            `json:"name"`
+	Hostname    string            `json:"hostname"`
+	Revision    int64             `json:"revision"`
+	Status      string            `json:"status"`
+	Deleting    bool              `json:"deleting,omitempty"`
+	Mode        string            `json:"mode,omitempty"`
+	Template    string            `json:"template,omitempty"`
+	EmptyPolicy string            `json:"empty_policy,omitempty"`
+	Upstream    *upstreamResponse `json:"upstream,omitempty"`
+}
+
+type upstreamResponse struct {
+	Source   string `json:"source"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
 }
 
 func (s httpService) response() serviceResponse {
 	result := serviceResponse{Name: s.name, Hostname: s.hostname, Revision: s.revision, Status: s.status, Deleting: s.deleting}
-	result.Upstream.Source, result.Upstream.Host, result.Upstream.Port, result.Upstream.Protocol = s.source, s.host, s.port, s.protocol
+	if s.mode == "shared" {
+		result.Mode, result.Template, result.EmptyPolicy = s.mode, s.template, s.emptyPolicy
+	} else {
+		result.Upstream = &upstreamResponse{s.source, s.host, s.port, s.protocol}
+	}
 	return result
 }
 
 type httpOperation struct {
 	id, previous                          int64
 	name, action, before, desired, status string
+	expiresBackends                       bool
 }
 
 func lastHTTPOperation(ctx context.Context, query registryQuery) (httpOperation, error) {
 	var op httpOperation
-	err := query.QueryRowContext(ctx, `SELECT id, previous_revision, name, action, prior_hash, desired_hash, status
-		FROM http_operations ORDER BY id DESC LIMIT 1`).Scan(&op.id, &op.previous, &op.name, &op.action, &op.before, &op.desired, &op.status)
+	err := query.QueryRowContext(ctx, `SELECT id, previous_revision, name, action, prior_hash, desired_hash, status, expires_backends
+		FROM http_operations ORDER BY id DESC LIMIT 1`).Scan(&op.id, &op.previous, &op.name, &op.action, &op.before, &op.desired, &op.status, &op.expiresBackends)
 	if errors.Is(err, sql.ErrNoRows) {
 		return op, nil
 	}
@@ -82,55 +95,88 @@ func lastHTTPOperation(ctx context.Context, query registryQuery) (httpOperation,
 }
 
 func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHTTPView) ([]any, []normalizedHTTPRegistration, error) {
-	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE r.name IS NOT NULL AND r.deleting = 0 ORDER BY s.name`)
+	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL)
+		AND COALESCE(r.deleting, sh.deleting) = 0 ORDER BY s.name`)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	routes := make([]any, 0)
-	input := make([]normalizedHTTPRegistration, 0)
-	hostnames := make(map[string]bool)
+	var services []httpService
 	for rows.Next() {
 		s, err := readHTTPService(rows)
 		if err != nil {
+			rows.Close()
 			return nil, nil, err
 		}
-		route, err := g.renderHTTPRoute(s, view)
-		if err != nil {
-			return nil, nil, err
-		}
-		if hostnames[s.hostname] {
+		services = append(services, s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	input := make([]normalizedHTTPRegistration, 0, len(services))
+	for _, s := range services {
+		if s.kind != "http" || (s.mode != "independent" && s.mode != "shared") {
 			return nil, nil, errManagedConflict
 		}
-		hostnames[s.hostname] = true
-		routes = append(routes, route)
-		input = append(input, normalizedHTTPRegistration{
+		item := normalizedHTTPRegistration{
 			Name: s.name, Owner: s.owner, Listener: s.listener, Hostname: s.hostname, Revision: s.revision,
 			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Dials: json.RawMessage(s.dials),
-		})
+		}
+		if s.mode == "shared" {
+			item.Mode, item.Template, item.EmptyPolicy = s.mode, s.template, s.emptyPolicy
+			item.Backends, err = readSharedBackends(ctx, tx, s.name)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		input = append(input, item)
 	}
-	return routes, input, rows.Err()
+	routes, err := g.renderHTTPRegistrations(input, view)
+	return routes, input, err
 }
 
-func (g *Gate) renderHTTPRoute(s httpService, view *managedHTTPView) (any, error) {
-	id, host := serviceRouteNames(g.Namespace, s.name, g.HTTPRegistration.Domain)
-	if s.hostname != host || s.listener != g.HTTPRegistration.Listener || s.kind != "http" || s.mode != "independent" ||
-		!configName.MatchString(s.name) || canonicalHostname(host) != host || view.conflicts(id, host) {
-		return nil, errManagedConflict
+func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view *managedHTTPView) ([]any, error) {
+	routes := make([]any, 0, len(input))
+	hostnames := make(map[string]bool)
+	for _, s := range input {
+		id, host := serviceRouteNames(g.Namespace, s.Name, g.HTTPRegistration.Domain)
+		if s.Hostname != host || s.Listener != g.HTTPRegistration.Listener || !configName.MatchString(s.Name) ||
+			canonicalHostname(host) != host || hostnames[host] || view.conflicts(id, host) {
+			return nil, errManagedConflict
+		}
+		hostnames[host] = true
+
+		var handler any
+		var err error
+		switch s.Mode {
+		case "":
+			upstream, upstreamErr := g.upstreamPolicy.pinnedHTTPUpstream(httpService{
+				source: s.Source, host: s.Host, port: s.Port, protocol: s.Protocol, dials: string(s.Dials),
+			})
+			if upstreamErr != nil {
+				return nil, upstreamErr
+			}
+			var proxy map[string]any
+			raw := caddyconfig.JSONModuleObject(upstream.proxyHandler(), "handler", "reverse_proxy", nil)
+			err = json.Unmarshal(raw, &proxy)
+			handler = proxy
+		case "shared":
+			handler, err = g.sharedHTTPHandler(s)
+		default:
+			return nil, errManagedConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		if handler != nil {
+			routes = append(routes, map[string]any{
+				"@id": id, "match": []any{map[string]any{"host": []any{host}}},
+				"handle": []any{handler}, "terminal": true,
+			})
+		}
 	}
-	upstream, err := g.upstreamPolicy.pinnedHTTPUpstream(s)
-	if err != nil {
-		return nil, err
-	}
-	var handler map[string]any
-	raw := caddyconfig.JSONModuleObject(upstream.proxyHandler(), "handler", "reverse_proxy", nil)
-	if err := json.Unmarshal(raw, &handler); err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"@id": id, "match": []any{map[string]any{"host": []any{host}}},
-		"handle": []any{handler}, "terminal": true,
-	}, nil
+	return routes, nil
 }
 
 func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, error) {
@@ -228,14 +274,10 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 		return prepared, apiUnavailable()
 	}
 	defer tx.Rollback()
-	key := credentialKey{domain: identity.trustDomain, spki: sha256.Sum256(identity.certificate.RawSubjectPublicKeyInfo)}
-	principal, err := activePrincipal(ctx, tx, key)
-	if errors.Is(err, errUnauthenticated) || err == nil && principal != identity.principalID {
-		return prepared, apiDenied()
+	if problem := h.gate.checkHTTPWriter(ctx, tx, store, identity); problem != nil {
+		return prepared, problem
 	}
-	if err != nil || h.gate.store.Load() != store {
-		return prepared, apiUnavailable()
-	}
+	principal := identity.principalID
 
 	previous, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
 	policy := h.gate.authorization
@@ -322,23 +364,43 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 		if !create && condition.match == 0 {
 			return prepared, revisionFailed()
 		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO http_operations (name, action, previous_revision, prior_hash, desired_hash, status, created_at)
-			VALUES (?, ?, ?, ?, '', 'pending', ?)`, name, action, previous.revision, view.activeHash, time.Now().Unix())
+		op, err = beginHTTPChange(ctx, tx, name, action, previous.revision, view.activeHash)
 		if err != nil {
 			return prepared, apiUnavailable()
 		}
-		id, err := result.LastInsertId()
-		if err != nil {
-			return prepared, apiUnavailable()
-		}
-		op = httpOperation{id: id}
+
 		prepared.service.revision, prepared.service.status = op.id, "pending"
 		if err := prepared.service.save(ctx, tx); err != nil {
 			return prepared, apiUnavailable()
 		}
 	}
-	var normalized []normalizedHTTPRegistration
-	prepared.routes, normalized, err = h.gate.renderHTTPRoutes(ctx, tx, view)
+	return h.gate.finishHTTPChange(ctx, tx, view, prepared, op)
+}
+
+func (g *Gate) checkHTTPWriter(ctx context.Context, tx *sql.Tx, store *desiredStore, identity authenticatedIdentity) *apiProblem {
+	key := credentialKey{domain: identity.trustDomain, spki: sha256.Sum256(identity.certificate.RawSubjectPublicKeyInfo)}
+	principal, err := activePrincipal(ctx, tx, key)
+	if errors.Is(err, errUnauthenticated) || err == nil && principal != identity.principalID {
+		return apiDenied()
+	}
+	if err != nil || g.store.Load() != store {
+		return apiUnavailable()
+	}
+	return nil
+}
+
+func beginHTTPChange(ctx context.Context, tx *sql.Tx, name, action string, previous int64, activeHash string) (httpOperation, error) {
+	result, err := tx.ExecContext(ctx, `INSERT INTO http_operations (name, action, previous_revision, prior_hash, desired_hash, status, created_at)
+		VALUES (?, ?, ?, ?, '', 'pending', ?)`, name, action, previous, activeHash, time.Now().Unix())
+	if err != nil {
+		return httpOperation{}, err
+	}
+	id, err := result.LastInsertId()
+	return httpOperation{id: id}, err
+}
+
+func (g *Gate) finishHTTPChange(ctx context.Context, tx *sql.Tx, view *managedHTTPView, prepared preparedHTTPChange, op httpOperation) (preparedHTTPChange, *apiProblem) {
+	routes, normalized, err := g.renderHTTPRoutes(ctx, tx, view)
 	if errors.Is(err, errManagedConflict) {
 		return prepared, managedConflict()
 	}
@@ -348,7 +410,8 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 	if err != nil {
 		return prepared, apiUnavailable()
 	}
-	prepared.desired, err = managedRoutesHash(prepared.routes)
+	prepared.routes = routes
+	prepared.desired, err = managedRoutesHash(routes)
 	if err != nil {
 		return prepared, apiUnavailable()
 	}
@@ -358,10 +421,10 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 	if _, err := tx.ExecContext(ctx, "UPDATE http_operations SET desired_hash = ?, status = 'pending' WHERE id = ?", prepared.desired, op.id); err != nil {
 		return prepared, apiUnavailable()
 	}
-	if err := saveHTTPSnapshot(ctx, tx, op.id, normalized, prepared.routes, prepared.desired); err != nil {
+	if err := saveHTTPSnapshot(ctx, tx, op.id, normalized, routes, prepared.desired); err != nil {
 		return prepared, apiUnavailable()
 	}
-	if err := pruneSnapshots(ctx, tx, h.gate.snapshotRetention()); err != nil {
+	if err := pruneSnapshots(ctx, tx, g.snapshotRetention()); err != nil {
 		return prepared, apiUnavailable()
 	}
 	if err := tx.Commit(); err != nil {

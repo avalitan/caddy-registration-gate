@@ -1,0 +1,442 @@
+package registrationgate
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+type sharedServiceSettings struct {
+	template, emptyPolicy string
+}
+
+func sharedServiceInput(body map[string]any) (sharedServiceSettings, *apiProblem) {
+	settings := sharedServiceSettings{template: "round_robin", emptyPolicy: "unavailable"}
+	for key, value := range body {
+		text, ok := value.(string)
+		switch key {
+		case "mode":
+			if !ok || text != "shared" {
+				return settings, invalidInput("mode must be shared")
+			}
+		case "template":
+			if _, known := sharedHTTPTemplates[text]; !ok || !known {
+				return settings, invalidInput("unknown shared HTTP template")
+			}
+			settings.template = text
+		case "empty_policy":
+			if !ok || !validEmptyPolicy(text) {
+				return settings, invalidInput("unknown empty-service policy")
+			}
+			settings.emptyPolicy = text
+		default:
+			return settings, invalidInput("unknown shared service field")
+		}
+	}
+	return settings, nil
+}
+
+func backendInput(body map[string]any) (upstreamTarget, int, *apiProblem) {
+	var maxRequests int
+	if v, present := body["max_requests"]; present {
+		number, ok := v.(json.Number)
+		value, err := strconv.Atoi(string(number))
+		if !ok || err != nil || value < 0 || value > 10000 {
+			return upstreamTarget{}, 0, invalidInput("max_requests must be an integer between 0 and 10000")
+		}
+		maxRequests = value
+		delete(body, "max_requests")
+	}
+	target, problem := serviceInput(body)
+	if problem == nil && target.protocol != "" && target.protocol != "http" {
+		problem = &apiProblem{http.StatusUnprocessableEntity, "unsupported", "shared HTTP templates require HTTP upstreams"}
+	}
+	return target, maxRequests, problem
+}
+
+func checkSharedAnchor(ctx context.Context, tx *sql.Tx, view *managedHTTPView) *apiProblem {
+	op, err := lastHTTPOperation(ctx, tx)
+	if err != nil {
+		return apiUnavailable()
+	}
+	if op.id != 0 && op.status != "applied" {
+		return &apiProblem{http.StatusConflict, "pending_change", "wait for the unresolved registration change before applying another"}
+	}
+	expected := op.desired
+	if op.id == 0 {
+		expected, _ = managedRoutesHash([]any{})
+	}
+	if view.activeHash != expected {
+		return managedConflict()
+	}
+	return nil
+}
+
+func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authenticatedIdentity, store *desiredStore, view *managedHTTPView,
+	name, action string, condition revisionCondition, settings sharedServiceSettings) (preparedHTTPChange, *apiProblem) {
+	var change preparedHTTPChange
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return change, apiUnavailable()
+	}
+	defer tx.Rollback()
+	if problem := g.checkHTTPWriter(ctx, tx, store, identity); problem != nil {
+		return change, problem
+	}
+	s, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
+	create := errors.Is(err, sql.ErrNoRows)
+	if create {
+		if action == "delete" {
+			return change, apiNotFound()
+		}
+		if !g.authorization.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, shared: true}) {
+			return change, apiDenied()
+		}
+		_, host := serviceRouteNames(g.Namespace, name, g.HTTPRegistration.Domain)
+		s = httpService{name: name, owner: identity.principalID, kind: "http", mode: "shared", hostname: host, listener: g.HTTPRegistration.Listener}
+	} else {
+		if err != nil {
+			return change, apiUnavailable()
+		}
+		if !g.authorization.allows(identity, serviceRead, s.access()) {
+			return change, apiNotFound()
+		}
+		if !g.authorization.allows(identity, serviceManage, s.access()) {
+			return change, apiDenied()
+		}
+		if s.kind != "http" || s.mode != "shared" || s.template == "" {
+			return change, &apiProblem{http.StatusUnprocessableEntity, "unsupported", "an existing service cannot change mode"}
+		}
+	}
+	if problem := checkSharedAnchor(ctx, tx, view); problem != nil {
+		return change, problem
+	}
+	if !condition.matches(s.revision) {
+		return change, revisionFailed()
+	}
+	if action == "put" {
+		if !g.allowsSharedTemplate(settings.template) {
+			return change, apiDenied()
+		}
+		if !create && s.template == settings.template && s.emptyPolicy == settings.emptyPolicy {
+			return preparedHTTPChange{service: s, noop: true}, nil
+		}
+	}
+	if !create && condition.match == 0 {
+		return change, revisionFailed()
+	}
+	op, err := beginHTTPChange(ctx, tx, name, action, s.revision, view.activeHash)
+	if err != nil {
+		return change, apiUnavailable()
+	}
+	s.revision, s.deleting = op.id, action == "delete"
+	if action == "put" {
+		s.template, s.emptyPolicy = settings.template, settings.emptyPolicy
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, empty_policy, revision)
+		VALUES (?, ?, 'http', 'shared', ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
+		empty_policy = excluded.empty_policy, revision = excluded.revision`,
+		s.name, s.owner, s.listener, s.hostname, s.emptyPolicy, s.revision); err != nil {
+		return change, apiUnavailable()
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_services (name, template, deleting) VALUES (?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET template = excluded.template, deleting = excluded.deleting, delete_when_empty = 0`,
+		s.name, s.template, s.deleting); err != nil {
+		return change, apiUnavailable()
+	}
+	return g.finishHTTPChange(ctx, tx, view, preparedHTTPChange{service: s, created: create}, op)
+}
+
+type backendMutation struct {
+	service, instance string
+	condition         revisionCondition
+	target            upstreamTarget
+	maxRequests       int
+	deleting          bool
+}
+
+type backendResponse struct {
+	Name        string           `json:"name"`
+	Service     string           `json:"service"`
+	Revision    int64            `json:"revision"`
+	Status      string           `json:"status"`
+	Upstream    upstreamResponse `json:"upstream"`
+	MaxRequests int              `json:"max_requests,omitempty"`
+}
+
+func (b normalizedHTTPBackend) response(service, status string) backendResponse {
+	return backendResponse{
+		Name: b.Name, Service: service, Revision: b.Revision, Status: status,
+		Upstream: upstreamResponse{b.Source, b.Host, b.Port, "http"}, MaxRequests: b.MaxRequests,
+	}
+}
+
+func (h *Handler) getHTTPBackend(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity, name, instance string) *apiProblem {
+	store := h.gate.store.Load()
+	if store == nil {
+		return apiUnavailable()
+	}
+	ctx := r.Context()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return apiUnavailable()
+	}
+	defer tx.Rollback()
+	s, err := findSharedHTTPService(ctx, tx, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apiNotFound()
+	}
+	if err != nil {
+		return apiUnavailable()
+	}
+	b, err := readSharedBackend(tx.QueryRowContext(ctx, sharedBackendSelect+" AND b.instance_name = ?", name, instance))
+	if errors.Is(err, sql.ErrNoRows) {
+		return apiNotFound()
+	}
+	if err != nil {
+		return apiUnavailable()
+	}
+	target := s.access()
+	target.backendOwner = b.Owner
+	if !h.gate.authorization.allows(identity, backendManageOwn, target) &&
+		!h.gate.authorization.allows(identity, backendContribute, target) {
+		return apiNotFound()
+	}
+	var status string
+	if err := tx.QueryRowContext(ctx, "SELECT status FROM http_operations WHERE id = ?", b.Revision).Scan(&status); err != nil {
+		return apiUnavailable()
+	}
+	w.Header().Set("ETag", revisionETag(b.Revision))
+	writeAPIJSON(w, http.StatusOK, b.response(name, status))
+	return nil
+}
+
+func (h *Handler) writeHTTPBackend(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity, name, instance string) *apiProblem {
+	condition, problem := requestedRevision(r.Header)
+	if problem != nil {
+		return problem
+	}
+	input := backendMutation{service: name, instance: instance, condition: condition, deleting: r.Method == http.MethodDelete}
+	if input.deleting {
+		if r.ContentLength != 0 {
+			return invalidInput("DELETE does not accept a request body")
+		}
+	} else {
+		body, problem := readJSONObject(w, r)
+		if problem != nil {
+			return problem
+		}
+		input.target, input.maxRequests, problem = backendInput(body)
+		if problem != nil {
+			return problem
+		}
+	}
+	store := h.gate.store.Load()
+	if store == nil || h.gate.HTTPRegistration == nil || !store.httpMu.TryLock() {
+		return apiUnavailable()
+	}
+	defer store.httpMu.Unlock()
+	client := adminHTTPClient(h.gate.AdminSocket)
+	view, err := h.gate.readManagedHTTP(r.Context(), client)
+	if errors.Is(err, errManagedConflict) {
+		return managedConflict()
+	}
+	if err != nil {
+		return apiUnavailable()
+	}
+	change, b, problem := h.gate.prepareHTTPBackend(r.Context(), identity, store, view, input)
+	if problem != nil {
+		return problem
+	}
+	if change.noop {
+		w.Header().Set("ETag", revisionETag(b.Revision))
+		writeAPIJSON(w, http.StatusOK, b.response(name, "applied"))
+		return nil
+	}
+	applied, problem := h.gate.applyHTTPChange(r.Context(), store, client, view, change)
+	if problem != nil {
+		return problem
+	}
+	if !applied {
+		w.Header().Set("ETag", revisionETag(b.Revision))
+		writeAPIJSON(w, http.StatusAccepted, b.response(name, "pending"))
+		return nil
+	}
+	if input.deleting {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
+	status := http.StatusOK
+	if change.created {
+		status = http.StatusCreated
+	}
+	w.Header().Set("ETag", revisionETag(b.Revision))
+	writeAPIJSON(w, status, b.response(name, "applied"))
+	return nil
+}
+
+func findSharedHTTPService(ctx context.Context, tx *sql.Tx, name string) (httpService, error) {
+	return readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE sh.name = ? AND sh.deleting = 0", name))
+}
+
+func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIdentity, store *desiredStore, view *managedHTTPView,
+	input backendMutation) (preparedHTTPChange, normalizedHTTPBackend, *apiProblem) {
+	var change preparedHTTPChange
+	var b normalizedHTTPBackend
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return change, b, apiUnavailable()
+	}
+	defer tx.Rollback()
+	if problem := g.checkHTTPWriter(ctx, tx, store, identity); problem != nil {
+		return change, b, problem
+	}
+	s, err := findSharedHTTPService(ctx, tx, input.service)
+	if errors.Is(err, sql.ErrNoRows) {
+		return change, b, apiNotFound()
+	}
+	if err != nil {
+		return change, b, apiUnavailable()
+	}
+	b, err = readSharedBackend(tx.QueryRowContext(ctx, sharedBackendSelect+" AND b.instance_name = ?", input.service, input.instance))
+	create := errors.Is(err, sql.ErrNoRows)
+	if !create && err != nil {
+		return change, b, apiUnavailable()
+	}
+	target := s.access()
+	target.backendOwner = b.Owner
+	action := backendManageOwn
+	if create {
+		action = backendContribute
+		if input.deleting {
+			return change, b, apiNotFound()
+		}
+	}
+	if !g.authorization.allows(identity, action, target) {
+		if (b.Owner != "" && b.Owner != identity.principalID) || !g.authorization.allows(identity, serviceRead, target) {
+			return change, b, apiNotFound()
+		}
+		return change, b, apiDenied()
+	}
+	if problem := checkSharedAnchor(ctx, tx, view); problem != nil {
+		return change, b, problem
+	}
+	if !input.condition.matches(b.Revision) {
+		return change, b, revisionFailed()
+	}
+	if !input.deleting {
+		upstream, err := g.upstreamPolicy.resolve(ctx, input.target, systemUpstreamResolver)
+		if errors.Is(err, errUpstreamResolution) {
+			return change, b, apiUnavailable()
+		}
+		if err != nil {
+			return change, b, apiDenied()
+		}
+		var candidate httpService
+		if err := candidate.setUpstream(input.target, upstream); err != nil {
+			return change, b, apiUnavailable()
+		}
+		if !create && b.Host == candidate.host && b.Source == candidate.source && b.Port == candidate.port &&
+			string(b.Dials) == candidate.dials && b.MaxRequests == input.maxRequests {
+			if err := renewHTTPBackend(ctx, tx, s.name, b, time.Now()); err != nil || tx.Commit() != nil {
+				return change, b, apiUnavailable()
+			}
+			return preparedHTTPChange{service: s, noop: true}, b, nil
+		}
+		b = normalizedHTTPBackend{Name: input.instance, Owner: identity.principalID, Host: candidate.host, Source: candidate.source,
+			Port: candidate.port, Dials: json.RawMessage(candidate.dials), MaxRequests: input.maxRequests}
+	}
+	if !create && input.condition.match == 0 {
+		return change, b, revisionFailed()
+	}
+	if input.deleting {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM backends WHERE service_name = ? AND instance_name = ?", s.name, b.Name); err != nil {
+			return change, b, apiUnavailable()
+		}
+		if err := markEmptySharedHTTPService(ctx, tx, &s); err != nil {
+			return change, b, apiUnavailable()
+		}
+	}
+	op, err := reviseSharedHTTPService(ctx, tx, view, &s)
+	if err != nil {
+		return change, b, apiUnavailable()
+	}
+	b.Revision = op.id
+	if !input.deleting {
+		if err := saveSharedBackend(ctx, tx, s.name, b); err != nil {
+			return change, b, apiUnavailable()
+		}
+	}
+	change, problem := g.finishHTTPChange(ctx, tx, view, preparedHTTPChange{service: s, created: create}, op)
+	return change, b, problem
+}
+
+func reviseSharedHTTPService(ctx context.Context, tx *sql.Tx, view *managedHTTPView, s *httpService) (httpOperation, error) {
+	action := "put"
+	if s.deleting {
+		action = "delete"
+	}
+	op, err := beginHTTPChange(ctx, tx, s.name, action, s.revision, view.activeHash)
+	if err != nil {
+		return op, err
+	}
+	s.revision = op.id
+	if _, err := tx.ExecContext(ctx, "UPDATE services SET revision = ? WHERE name = ?", s.revision, s.name); err != nil {
+		return op, err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE shared_http_services SET deleting = ?, delete_when_empty = ? WHERE name = ?", s.deleting, s.deleteWhenEmpty, s.name)
+	return op, err
+}
+
+func markEmptySharedHTTPService(ctx context.Context, tx *sql.Tx, s *httpService) error {
+	if s.emptyPolicy != "delete" {
+		return nil
+	}
+	var empty, pinned bool
+	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM backends WHERE service_name = ?),
+		EXISTS (SELECT 1 FROM config_snapshot_pins)`, s.name).Scan(&empty, &pinned); err != nil {
+		return err
+	}
+	// All recovery snapshots cover the complete managed anchor. Defer
+	// automatic definition deletion while any recovery work pins a revision.
+	s.deleting, s.deleteWhenEmpty = empty && !pinned, empty && pinned
+	return nil
+}
+
+func saveSharedBackend(ctx context.Context, tx *sql.Tx, service string, b normalizedHTTPBackend) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO backends (service_name, instance_name, owner_principal_id, address_source, address, port, status)
+		VALUES (?, ?, ?, ?, ?, ?, 'active') ON CONFLICT(service_name, instance_name) DO UPDATE SET
+		address_source = excluded.address_source, address = excluded.address, port = excluded.port
+		WHERE backends.owner_principal_id = excluded.owner_principal_id AND backends.status = 'active'`,
+		service, b.Name, b.Owner, b.Source, b.Host, b.Port)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return errForbidden
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_backends (service_name, instance_name, revision, dials, max_requests)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT(service_name, instance_name) DO UPDATE SET
+		revision = excluded.revision, dials = excluded.dials, max_requests = excluded.max_requests`,
+		service, b.Name, b.Revision, string(b.Dials), b.MaxRequests); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE shared_http_services SET delete_when_empty = 0 WHERE name = ? AND delete_when_empty = 1", service); err != nil {
+		return err
+	}
+	return renewHTTPBackend(ctx, tx, service, b, time.Now())
+}
+
+const defaultHTTPBackendTTL = 24 * time.Hour
+
+func renewHTTPBackend(ctx context.Context, tx *sql.Tx, service string, b normalizedHTTPBackend, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO leases (service_name, backend_name, renewer_principal_id, expires_at, last_heartbeat_at, policy)
+		VALUES (?, ?, ?, ?, ?, 'default') ON CONFLICT (service_name, backend_name) WHERE backend_name IS NOT NULL DO UPDATE
+		SET expires_at = excluded.expires_at, last_heartbeat_at = excluded.last_heartbeat_at`,
+		service, b.Name, b.Owner, now.Add(defaultHTTPBackendTTL).Unix(), now.Unix())
+	return err
+}

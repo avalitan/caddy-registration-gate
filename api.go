@@ -71,7 +71,8 @@ func (h *Handler) writeProblem(w http.ResponseWriter, requestID string, problem 
 func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
 	path := r.URL.EscapedPath()
 	name, named := strings.CutPrefix(path, "/api/v1/services/")
-	if named && !configName.MatchString(name) {
+	service, instance, backend := strings.Cut(name, "/backends/")
+	if named && (!configName.MatchString(service) || (backend && !configName.MatchString(instance))) {
 		return apiNotFound()
 	}
 	var allow string
@@ -106,6 +107,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 		case "/api/v1/services":
 			return h.listHTTPServices(w, r, identity)
 		default:
+			if backend {
+				return h.getHTTPBackend(w, r, identity, service, instance)
+			}
 			return h.getHTTPService(w, r, identity, name)
 		}
 	}
@@ -115,6 +119,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	}
 	if path == "/api/v1/validate" {
 		return h.validate(w, r, identity)
+	}
+	if backend {
+		return h.writeHTTPBackend(w, r, identity, service, instance)
 	}
 	return h.writeHTTPService(w, r, identity, name)
 }
@@ -214,7 +221,14 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	if !ok {
 		return invalidInput("service must be a JSON object")
 	}
-	upstream, problem := serviceInput(service)
+	var upstream upstreamTarget
+	var settings sharedServiceSettings
+	shared := service["mode"] == "shared"
+	if shared {
+		settings, problem = sharedServiceInput(service)
+	} else {
+		upstream, problem = serviceInput(service)
+	}
 	if problem != nil {
 		return problem
 	}
@@ -255,14 +269,18 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 		if !policy.allows(identity, serviceManage, target) {
 			return apiDenied()
 		}
-		if serviceType != "http" || target.shared {
-			return &apiProblem{http.StatusUnprocessableEntity, "unsupported", "only independent HTTP services can be validated here"}
+		if serviceType != "http" || target.shared != shared {
+			return &apiProblem{http.StatusUnprocessableEntity, "unsupported", "an existing service cannot change mode or type"}
 		}
 	}
 	if !condition.matches(revision) {
 		return &apiProblem{http.StatusPreconditionFailed, "precondition_failed", "service revision precondition failed"}
 	}
-	if _, err := h.gate.upstreamPolicy.resolve(r.Context(), upstream, systemUpstreamResolver); err != nil {
+	if shared {
+		if h.gate.HTTPRegistration == nil || !h.gate.allowsSharedTemplate(settings.template) {
+			return apiDenied()
+		}
+	} else if _, err := h.gate.upstreamPolicy.resolve(r.Context(), upstream, systemUpstreamResolver); err != nil {
 		if errors.Is(err, errUpstreamResolution) {
 			return apiUnavailable()
 		}
