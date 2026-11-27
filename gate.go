@@ -2,6 +2,7 @@ package registrationgate
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -43,6 +44,7 @@ type Gate struct {
 	Authorization        []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration     *HTTPRegistrationConfig `json:"http_registration,omitempty"`
 	SnapshotRetention    int                     `json:"snapshot_retention,omitempty"`
+	ReconcileInterval    caddy.Duration          `json:"reconcile_interval,omitempty"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
@@ -50,13 +52,18 @@ type Gate struct {
 	upstreamPolicy       upstreamPolicy
 	authorization        authorizationPolicy
 	validationLimit      *rate.Limiter
+	logger               *slog.Logger
+	stopReconciler       context.CancelFunc
 }
 
 func (*Gate) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{ID: moduleName, New: func() caddy.Module { return &Gate{} }}
 }
 
-func (g *Gate) Provision(_ caddy.Context) error {
+func (g *Gate) Provision(ctx caddy.Context) error {
+	if g.ReconcileInterval < 0 {
+		return fmt.Errorf("reconcile_interval must be positive when set")
+	}
 	if g.SnapshotRetention < 0 {
 		return fmt.Errorf("snapshot_retention must be positive when set")
 	}
@@ -112,6 +119,7 @@ func (g *Gate) Provision(_ caddy.Context) error {
 	g.upstreamPolicy = policy
 	g.authorization = authorization
 	g.validationLimit = rate.NewLimiter(10, 20)
+	g.logger = ctx.Slogger()
 	return nil
 }
 
@@ -171,12 +179,23 @@ func (g *Gate) Start() error {
 		return errors.Join(fmt.Errorf("provision registration credentials: %w", err), closeErr)
 	}
 	g.store.Store(store)
+	if g.HTTPRegistration != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		g.stopReconciler = cancel
+		go g.runHTTPReconciler(ctx, store)
+	}
 	return nil
 }
 
 func (g *Gate) Stop() error {
 	store := g.store.Swap(nil)
 	if store == nil {
+		return nil
+	}
+	if g.stopReconciler != nil {
+		// A reconciler PATCH can itself reload Caddy. The worker releases the
+		// store when its current pass finishes, after Stop has returned.
+		g.stopReconciler()
 		return nil
 	}
 	_, err := desiredStores.Delete(store.scope.anchor)

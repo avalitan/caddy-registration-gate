@@ -95,31 +95,42 @@ func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHT
 		if err != nil {
 			return nil, nil, err
 		}
-		id, host := serviceRouteNames(g.Namespace, s.name, g.HTTPRegistration.Domain)
-		if s.hostname != host || s.listener != g.HTTPRegistration.Listener || s.kind != "http" || s.mode != "independent" ||
-			!configName.MatchString(s.name) || canonicalHostname(host) != host || hostnames[host] || view.conflicts(id, host) {
-			return nil, nil, errManagedConflict
-		}
-		hostnames[host] = true
-		upstream, err := g.upstreamPolicy.pinnedHTTPUpstream(s)
+		route, err := g.renderHTTPRoute(s, view)
 		if err != nil {
 			return nil, nil, err
 		}
-		var handler map[string]any
-		raw := caddyconfig.JSONModuleObject(upstream.proxyHandler(), "handler", "reverse_proxy", nil)
-		if err := json.Unmarshal(raw, &handler); err != nil {
-			return nil, nil, err
+		if hostnames[s.hostname] {
+			return nil, nil, errManagedConflict
 		}
-		routes = append(routes, map[string]any{
-			"@id": id, "match": []any{map[string]any{"host": []any{host}}},
-			"handle": []any{handler}, "terminal": true,
-		})
+		hostnames[s.hostname] = true
+		routes = append(routes, route)
 		input = append(input, normalizedHTTPRegistration{
 			Name: s.name, Owner: s.owner, Listener: s.listener, Hostname: s.hostname, Revision: s.revision,
 			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Dials: json.RawMessage(s.dials),
 		})
 	}
 	return routes, input, rows.Err()
+}
+
+func (g *Gate) renderHTTPRoute(s httpService, view *managedHTTPView) (any, error) {
+	id, host := serviceRouteNames(g.Namespace, s.name, g.HTTPRegistration.Domain)
+	if s.hostname != host || s.listener != g.HTTPRegistration.Listener || s.kind != "http" || s.mode != "independent" ||
+		!configName.MatchString(s.name) || canonicalHostname(host) != host || view.conflicts(id, host) {
+		return nil, errManagedConflict
+	}
+	upstream, err := g.upstreamPolicy.pinnedHTTPUpstream(s)
+	if err != nil {
+		return nil, err
+	}
+	var handler map[string]any
+	raw := caddyconfig.JSONModuleObject(upstream.proxyHandler(), "handler", "reverse_proxy", nil)
+	if err := json.Unmarshal(raw, &handler); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"@id": id, "match": []any{map[string]any{"host": []any{host}}},
+		"handle": []any{handler}, "terminal": true,
+	}, nil
 }
 
 func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, error) {

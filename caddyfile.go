@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
@@ -44,6 +45,16 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.Errf("snapshot_retention must be a positive integer")
 			}
 			gate.SnapshotRetention = limit
+		case "reconcile_interval":
+			var value string
+			if gate.ReconcileInterval != 0 || !d.AllArgs(&value) {
+				return nil, d.ArgErr()
+			}
+			interval, err := caddy.ParseDuration(value)
+			if err != nil || interval <= 0 {
+				return nil, d.Errf("reconcile_interval must be a positive duration")
+			}
+			gate.ReconcileInterval = caddy.Duration(interval)
 		case "managed_anchor":
 			if gate.ManagedAnchor != "" || !d.AllArgs(&gate.ManagedAnchor) {
 				return nil, d.ArgErr()
