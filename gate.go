@@ -41,6 +41,8 @@ type Gate struct {
 	Namespace              string                  `json:"namespace"`
 	TrustDomains           map[string][]string     `json:"trust_domains"`
 	BootstrapCredentials   map[string][]string     `json:"bootstrap_credentials,omitempty"`
+	BootstrapCertificates  []BootstrapCertificate  `json:"bootstrap_certificates,omitempty"`
+	IdentityPolicies       []IdentityRule          `json:"identity_policies,omitempty"`
 	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`
@@ -51,14 +53,16 @@ type Gate struct {
 	LeaseCapToCertificate  bool                    `json:"lease_cap_to_certificate,omitempty"`
 	ConfigGuard            routeguard.Policy       `json:"config_guard,omitempty,omitzero"`
 
-	domainsByCA          map[[sha256.Size]byte]string
-	bootstrapCredentials map[credentialKey]struct{}
-	store                atomic.Pointer[desiredStore]
-	upstreamPolicy       upstreamPolicy
-	authorization        authorizationPolicy
-	validationLimit      *rate.Limiter
-	logger               *slog.Logger
-	stopReconciler       context.CancelFunc
+	domainsByCA           map[[sha256.Size]byte]string
+	bootstrapCredentials  map[credentialKey]struct{}
+	bootstrapCertificates map[certificateKey]struct{}
+	strictIdentity        identityPolicy
+	store                 atomic.Pointer[desiredStore]
+	upstreamPolicy        upstreamPolicy
+	authorization         authorizationPolicy
+	validationLimit       *rate.Limiter
+	logger                *slog.Logger
+	stopReconciler        context.CancelFunc
 }
 
 func (*Gate) CaddyModule() caddy.ModuleInfo {
@@ -126,12 +130,22 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
+	certificates, err := parseBootstrapCertificates(g.BootstrapCertificates, credentials)
+	if err != nil {
+		return err
+	}
+	strict, err := compileIdentityPolicy(g.IdentityPolicies)
+	if err != nil {
+		return err
+	}
 	authorization, err := compileAuthorization(g.TrustDomains, g.Authorization)
 	if err != nil {
 		return fmt.Errorf("authorization: %w", err)
 	}
 	g.domainsByCA = domainsByCA
 	g.bootstrapCredentials = credentials
+	g.bootstrapCertificates = certificates
+	g.strictIdentity = strict
 	g.upstreamPolicy = policy
 	g.authorization = authorization
 	g.validationLimit = rate.NewLimiter(10, 20)

@@ -290,7 +290,7 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 		if action == "delete" {
 			return prepared, apiNotFound()
 		}
-		if !policy.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute}) {
+		if !policy.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, listener: h.gate.HTTPRegistration.Listener}) {
 			return prepared, apiDenied()
 		}
 	} else {
@@ -390,9 +390,11 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 }
 
 func (g *Gate) checkHTTPWriter(ctx context.Context, tx *sql.Tx, store *desiredStore, identity authenticatedIdentity) *apiProblem {
-	key := credentialKey{domain: identity.trustDomain, spki: sha256.Sum256(identity.certificate.RawSubjectPublicKeyInfo)}
-	principal, err := activePrincipal(ctx, tx, key)
-	if errors.Is(err, errUnauthenticated) || err == nil && principal != identity.principalID {
+	key := certificateKey{credential: credentialKey{domain: identity.trustDomain, spki: sha256.Sum256(identity.certificate.RawSubjectPublicKeyInfo)},
+		fingerprint: identity.certificateFingerprint}
+	current, err := g.resolveCredential(ctx, tx, key)
+	if errors.Is(err, errUnauthenticated) || err == nil &&
+		(current.principalID != identity.principalID || (identity.exactCertificate && !current.exactCertificate)) {
 		return apiDenied()
 	}
 	if err != nil || g.store.Load() != store {

@@ -25,6 +25,8 @@ const (
 	l4TLS             permission = "l4-tls"
 	l4SSH             permission = "ssh"
 	configAdvanced    permission = "config:advanced"
+	credentialEnroll  permission = "credential:enroll"
+	credentialRetire  permission = "credential:retire"
 	adminTakeover     permission = "admin:takeover"
 	adminRevoke       permission = "admin:revoke"
 )
@@ -37,6 +39,7 @@ type permissionRequirements struct {
 var permissionRules = map[permission]permissionRequirements{
 	serviceCreate: {}, serviceRead: {}, serviceManage: {}, serviceDelegate: {},
 	backendContribute: {}, backendManageOwn: {}, listenerAssign: {},
+	credentialEnroll: {}, credentialRetire: {},
 	listenerCreate: {san: "cap:listener-create", namedResource: true},
 	l4TCP:          {san: "cap:l4-tcp", namedResource: true},
 	l4TLS:          {san: "cap:l4-tls", namedResource: true},
@@ -93,7 +96,8 @@ func compileAuthorization(domains map[string][]string, rules []AuthorizationRule
 
 func (p authorizationPolicy) permits(identity authenticatedIdentity, capability permission, resource string) bool {
 	requirements, known := permissionRules[capability]
-	if !known || identity.principalID == "" || identity.certificate == nil || !configName.MatchString(resource) {
+	if !known || identity.principalID == "" || identity.certificate == nil || !configName.MatchString(resource) ||
+		!identity.satisfiesIdentityPolicy(capability, resource, "") {
 		return false
 	}
 	exact, exactSet := p[authorizationKey{identity.trustDomain, capability, resource}]
@@ -147,7 +151,7 @@ func (g *Gate) authorize(r *http.Request, action permission, target resourceAcce
 }
 
 func (p authorizationPolicy) allows(identity authenticatedIdentity, action permission, target resourceAccess) bool {
-	if !p.permits(identity, action, target.name) {
+	if !p.permits(identity, action, target.name) || !identity.satisfiesIdentityPolicy(action, target.name, target.listener) {
 		return false
 	}
 	switch action {

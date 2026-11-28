@@ -187,6 +187,22 @@ SELECT s.name, NULL, s.owner_principal_id, unixepoch() + 86400, unixepoch(), 'de
 FROM services s JOIN http_registrations r ON r.name = s.name
 WHERE r.deleting = 0 AND s.mode = 'independent'
 ON CONFLICT (service_name) WHERE backend_name IS NULL DO NOTHING;
+`, `
+ALTER TABLE credentials ADD COLUMN enrolled_via_rotation INTEGER NOT NULL DEFAULT 0 CHECK (enrolled_via_rotation IN (0, 1));
+
+CREATE TABLE credential_enrollments (
+    token_hash BLOB PRIMARY KEY CHECK (length(token_hash) = 32),
+    trust_domain TEXT NOT NULL,
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    sponsor_spki BLOB NOT NULL CHECK (length(sponsor_spki) = 32),
+    sponsor_certificate BLOB NOT NULL CHECK (length(sponsor_certificate) = 32),
+    target_spki BLOB NOT NULL CHECK (length(target_spki) = 32),
+    target_certificate BLOB NOT NULL CHECK (length(target_certificate) = 32),
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (trust_domain, sponsor_spki) REFERENCES credentials(trust_domain, spki_sha256)
+) STRICT;
+CREATE INDEX credential_enrollments_by_expiry ON credential_enrollments(expires_at);
+CREATE INDEX credential_enrollments_by_sponsor ON credential_enrollments(trust_domain, sponsor_spki);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

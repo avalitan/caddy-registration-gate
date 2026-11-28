@@ -66,7 +66,7 @@ func (h *Handler) validateAdvancedHTTP(w http.ResponseWriter, r *http.Request, i
 		return problem
 	}
 	s, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
-	target := resourceAccess{name: name, route: httpRoute}
+	target := resourceAccess{name: name, route: httpRoute, listener: g.HTTPRegistration.Listener}
 	action, operation := serviceCreate, "create"
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

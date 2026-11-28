@@ -93,7 +93,7 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		if action == "delete" {
 			return change, apiNotFound()
 		}
-		if !g.authorization.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, shared: true}) {
+		if !g.authorization.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, listener: g.HTTPRegistration.Listener, shared: true}) {
 			return change, apiDenied()
 		}
 		_, host := serviceRouteNames(g.Namespace, name, g.HTTPRegistration.Domain)

@@ -36,7 +36,9 @@ type authenticatedIdentity struct {
 	certificateFingerprint [sha256.Size]byte
 	// The current verified leaf contains the SANs for this request. The store
 	// holds credential status and ownership, never a cached set of SAN grants.
-	certificate *x509.Certificate
+	certificate      *x509.Certificate
+	exactCertificate bool
+	strictIdentity   identityPolicy
 }
 
 func parseBootstrapCredentials(domains, bootstrap map[string][]string) (map[credentialKey]struct{}, error) {
@@ -98,51 +100,68 @@ func (s *desiredStore) bootstrapIdentity(domains map[string][]string, keys map[c
 	return tx.Commit()
 }
 
-func (g *Gate) authenticate(r *http.Request) (authenticatedIdentity, error) {
+func (g *Gate) verifiedClient(r *http.Request) (certificateKey, *x509.Certificate, error) {
 	domain := g.trustDomain(r.TLS)
 	if domain == "" {
-		return authenticatedIdentity{}, errUnauthenticated
+		return certificateKey{}, nil, errUnauthenticated
 	}
 	leaf := r.TLS.PeerCertificates[0]
 	if len(leaf.Raw) == 0 || len(leaf.RawSubjectPublicKeyInfo) == 0 {
-		return authenticatedIdentity{}, errUnauthenticated
+		return certificateKey{}, nil, errUnauthenticated
 	}
-	key := credentialKey{domain: domain, spki: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
-	if _, approved := g.bootstrapCredentials[key]; !approved {
-		return authenticatedIdentity{}, errUnauthenticated
+	return certificateKey{
+		credential:  credentialKey{domain: domain, spki: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)},
+		fingerprint: sha256.Sum256(leaf.Raw),
+	}, leaf, nil
+}
+
+func (g *Gate) authenticate(r *http.Request) (authenticatedIdentity, error) {
+	key, leaf, err := g.verifiedClient(r)
+	if err != nil {
+		return authenticatedIdentity{}, err
 	}
 	store := g.store.Load()
 	if store == nil {
 		return authenticatedIdentity{}, fmt.Errorf("registration database is unavailable")
 	}
-	principalID, err := activePrincipal(r.Context(), store.db, key)
-	if err != nil {
-		return authenticatedIdentity{}, err
-	}
-	return authenticatedIdentity{
-		principalID: principalID, trustDomain: domain, credentialID: key.id(),
-		certificateFingerprint: sha256.Sum256(leaf.Raw), certificate: leaf,
-	}, nil
+	identity, err := g.resolveCredential(r.Context(), store.db, key)
+	identity.certificate = leaf
+	return identity, err
 }
 
 type registryQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func activePrincipal(ctx context.Context, query registryQuery, key credentialKey) (string, error) {
+func (g *Gate) resolveCredential(ctx context.Context, query registryQuery, key certificateKey) (authenticatedIdentity, error) {
 	var principalID string
+	var enrolled, approved, revoked bool
 	err := query.QueryRowContext(ctx, `
-		SELECT p.id FROM credentials c
+		SELECT p.id, c.enrolled_via_rotation,
+		    COALESCE(a.authorized_at IS NOT NULL, 0), COALESCE(a.revoked_at IS NOT NULL, 0)
+		FROM credentials c
 		JOIN principals p ON p.id = c.principal_id
 		JOIN trust_domains t ON t.name = c.trust_domain
+		LEFT JOIN certificate_authorizations a
+		    ON a.trust_domain = c.trust_domain AND a.spki_sha256 = c.spki_sha256
+		    AND a.certificate_sha256 = ? AND a.scope_kind = 'credential' AND a.scope_name = '*'
 		WHERE c.trust_domain = ? AND c.spki_sha256 = ?
 		  AND t.enabled = 1 AND c.status = 'active' AND p.status = 'active'`,
-		key.domain, key.spki[:]).Scan(&principalID)
+		key.fingerprint[:], key.credential.domain, key.credential.spki[:]).Scan(&principalID, &enrolled, &approved, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", errUnauthenticated
+		return authenticatedIdentity{}, errUnauthenticated
 	}
 	if err != nil {
-		return "", fmt.Errorf("look up registration principal: %w", err)
+		return authenticatedIdentity{}, fmt.Errorf("look up registration credential: %w", err)
 	}
-	return principalID, nil
+	_, bootstrap := g.bootstrapCredentials[key.credential]
+	_, exactBootstrap := g.bootstrapCertificates[key]
+	exact := approved || exactBootstrap
+	if revoked || (!bootstrap && !enrolled) || (g.strictIdentity.strictPrincipal(principalID) && !exact) {
+		return authenticatedIdentity{}, errUnauthenticated
+	}
+	return authenticatedIdentity{
+		principalID: principalID, trustDomain: key.credential.domain, credentialID: key.credential.id(),
+		certificateFingerprint: key.fingerprint, exactCertificate: exact, strictIdentity: g.strictIdentity,
+	}, nil
 }

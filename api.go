@@ -43,6 +43,12 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	requestID := rand.Text()
 	w.Header().Set("X-Request-ID", requestID)
 	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.EscapedPath() == activationPath {
+		if problem := h.activateEnrollment(w, r); problem != nil {
+			h.writeProblem(w, requestID, problem)
+		}
+		return
+	}
 	identity, err := h.gate.authenticate(r)
 	if err != nil {
 		problem := apiUnavailable()
@@ -75,17 +81,19 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	if named && (!configName.MatchString(service) || (backend && !configName.MatchString(instance))) {
 		return apiNotFound()
 	}
+	credentialName, credentialRoute := strings.CutPrefix(path, "/api/v1/credentials/")
+	credentialID, credentialDelete := decodeFingerprint(credentialName)
 	var allow string
 	switch {
 	case path == "/api/v1/me", path == "/api/v1/services", path == "/api/v1/leases":
 		if r.Method != http.MethodGet {
 			allow = http.MethodGet
 		}
-	case path == "/api/v1/validate", path == "/api/v1/heartbeat":
+	case path == "/api/v1/validate", path == "/api/v1/heartbeat", path == enrollmentPath:
 		if r.Method != http.MethodPost {
 			allow = http.MethodPost
 		}
-	case path == "/api/v1/registration":
+	case path == "/api/v1/registration", credentialRoute && credentialDelete:
 		if r.Method != http.MethodDelete {
 			allow = http.MethodDelete
 		}
@@ -119,9 +127,14 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 			return h.getHTTPService(w, r, identity, name)
 		}
 	}
-	if !h.gate.validationLimit.Allow() {
-		w.Header().Set("Retry-After", "1")
-		return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many registration requests"}
+	if !h.allowAPIMutation(w) {
+		return rateLimitProblem()
+	}
+	if path == enrollmentPath {
+		return h.beginEnrollment(w, r, identity)
+	}
+	if credentialRoute && credentialDelete {
+		return h.retireCredential(w, r, identity, credentialID)
 	}
 	if path == "/api/v1/heartbeat" {
 		return h.serveHTTPLeases(w, r, identity)
@@ -136,6 +149,18 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 		return h.writeHTTPBackend(w, r, identity, service, instance)
 	}
 	return h.writeHTTPService(w, r, identity, name)
+}
+
+func (h *Handler) allowAPIMutation(w http.ResponseWriter) bool {
+	if h.gate.validationLimit.Allow() {
+		return true
+	}
+	w.Header().Set("Retry-After", "1")
+	return false
+}
+
+func rateLimitProblem() *apiProblem {
+	return &apiProblem{http.StatusTooManyRequests, "rate_limited", "too many registration requests"}
 }
 
 type certificateGrant struct {
@@ -260,6 +285,10 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	}
 
 	target := resourceAccess{name: name, route: httpRoute}
+	var listener string
+	if config := h.gate.HTTPRegistration; config != nil {
+		listener = config.Listener
+	}
 	var mode, serviceType string
 	var revision int64
 	err := store.db.QueryRowContext(r.Context(), `
@@ -270,6 +299,7 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		operation = "create"
+		target.listener = listener
 		if !policy.allows(identity, serviceCreate, target) {
 			return apiDenied()
 		}
