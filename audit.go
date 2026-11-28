@@ -67,6 +67,11 @@ func auditForRequest(r *http.Request, id string) *auditRequest {
 				}
 			}
 		}
+		if tail, ok := strings.CutPrefix(path, "/api/v1/services/"); ok && r.Method == http.MethodPost {
+			if service, takeover := strings.CutSuffix(tail, "/takeover"); takeover && configName.MatchString(service) {
+				event.Action, event.Resource = "service_takeover", service
+			}
+		}
 	}
 	return event
 }

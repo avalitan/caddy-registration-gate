@@ -117,6 +117,9 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	}
 
 	if op.id != 0 && op.status == "applied" && view.activeHash == op.desired {
+		if changed, err := g.processAutomaticSuccession(ctx, store, client, view); changed || err != nil {
+			return err
+		}
 		return g.expireHTTPLeases(ctx, store, client, view, time.Now())
 	}
 	if op.id == 0 {

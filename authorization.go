@@ -17,6 +17,8 @@ const (
 	serviceRead       permission = "service:read"
 	serviceManage     permission = "service:manage"
 	serviceDelegate   permission = "service:delegate"
+	serviceTransfer   permission = "service:transfer"
+	serviceTakeover   permission = "service:takeover-request"
 	backendContribute permission = "backend:contribute"
 	backendManageOwn  permission = "backend:manage-own"
 	listenerAssign    permission = "listener:assign"
@@ -38,7 +40,7 @@ type permissionRequirements struct {
 }
 
 var permissionRules = map[permission]permissionRequirements{
-	serviceCreate: {}, serviceRead: {}, serviceManage: {}, serviceDelegate: {},
+	serviceCreate: {}, serviceRead: {}, serviceManage: {}, serviceDelegate: {}, serviceTransfer: {}, serviceTakeover: {},
 	backendContribute: {}, backendManageOwn: {}, listenerAssign: {},
 	credentialEnroll: {}, credentialRetire: {},
 	listenerCreate:   {san: "cap:listener-create", namedResource: true},
@@ -137,6 +139,7 @@ type resourceAccess struct {
 	listener                     string
 	advanced                     bool
 	managementDenied             bool
+	contributionsPaused          bool
 }
 
 // authorize checks the credential through the store's connection pool. A caller
@@ -156,7 +159,7 @@ func (g *Gate) authorize(r *http.Request, action permission, target resourceAcce
 func (p authorizationPolicy) allows(identity authenticatedIdentity, action permission, target resourceAccess) bool {
 	if target.managementDenied {
 		switch action {
-		case serviceManage, serviceDelegate, backendContribute, backendManageOwn:
+		case serviceManage, serviceDelegate, serviceTransfer, backendContribute, backendManageOwn:
 			return false
 		}
 	}
@@ -164,20 +167,23 @@ func (p authorizationPolicy) allows(identity authenticatedIdentity, action permi
 		return false
 	}
 	switch action {
-	case serviceCreate, serviceRead, serviceManage, serviceDelegate, backendContribute, backendManageOwn:
+	case serviceCreate, serviceRead, serviceManage, serviceDelegate, serviceTransfer, serviceTakeover, backendContribute, backendManageOwn:
 		if !p.allowsServiceRoute(identity, target) {
 			return false
 		}
 	}
 	owner := target.serviceOwner == identity.principalID
-	contributor := target.shared && (target.delegatedBackendContribution || hasCertificateGrant(identity, "resource:"+target.name))
+	contributor := target.shared && !target.contributionsPaused &&
+		(target.delegatedBackendContribution || hasCertificateGrant(identity, "resource:"+target.name))
 	switch action {
 	case serviceCreate:
 		return target.serviceOwner == ""
 	case serviceRead:
 		return target.serviceOwner != "" && (owner || contributor)
-	case serviceManage, serviceDelegate:
+	case serviceManage, serviceDelegate, serviceTransfer:
 		return owner
+	case serviceTakeover:
+		return target.serviceOwner != "" && !owner
 	case backendContribute:
 		return target.serviceOwner != "" && target.shared && (owner || contributor) &&
 			(target.backendOwner == "" || target.backendOwner == identity.principalID)

@@ -45,7 +45,10 @@ func readSharedBackend(row rowScanner) (normalizedHTTPBackend, error) {
 }
 
 func readSharedBackends(ctx context.Context, tx *sql.Tx, name string) ([]normalizedHTTPBackend, error) {
-	rows, err := tx.QueryContext(ctx, sharedBackendSelect+" AND b.status = 'active' ORDER BY b.instance_name", name)
+	rows, err := tx.QueryContext(ctx, sharedBackendSelect+` AND b.status = 'active' AND EXISTS (
+		SELECT 1 FROM services s WHERE s.name = b.service_name
+			AND (s.contributions_paused = 0 OR b.owner_principal_id = s.owner_principal_id))
+		ORDER BY b.instance_name`, name)
 	if err != nil {
 		return nil, err
 	}

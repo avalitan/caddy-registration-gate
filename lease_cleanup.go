@@ -58,11 +58,15 @@ func (g *Gate) prepareExpiredHTTPLeases(ctx context.Context, store *desiredStore
 		LEFT JOIN shared_http_backends b ON b.service_name = l.service_name AND b.instance_name = l.backend_name
 		LEFT JOIN shared_http_services sh ON sh.name = b.service_name
 		LEFT JOIN backends raw ON raw.service_name = b.service_name AND raw.instance_name = b.instance_name
-		WHERE l.expires_at <= ? AND s.routing_disabled = 0 AND ((l.backend_name IS NULL AND r.deleting = 0)
-			OR (l.backend_name IS NOT NULL AND sh.deleting = 0 AND raw.status = 'active'))
+		WHERE l.expires_at <= ? AND s.routing_disabled = 0 AND s.principal_suspended = 0 AND ((l.backend_name IS NULL AND r.deleting = 0)
+			OR (l.backend_name IS NOT NULL AND sh.deleting = 0 AND raw.status = 'active'
+				AND (s.contributions_paused = 0 OR raw.owner_principal_id = s.owner_principal_id)))
 		UNION SELECT sh.name, '' FROM shared_http_services sh JOIN services s ON s.name = sh.name
-			WHERE s.routing_disabled = 0 AND sh.delete_when_empty = 1 AND sh.deleting = 0
+			WHERE s.routing_disabled = 0 AND s.principal_suspended = 0 AND sh.delete_when_empty = 1 AND sh.deleting = 0
 			AND NOT EXISTS (SELECT 1 FROM config_snapshot_pins)
+			AND NOT EXISTS (SELECT 1 FROM service_successors WHERE service_name = sh.name)
+			AND NOT EXISTS (SELECT 1 FROM takeover_requests WHERE service_name = sh.name
+				AND expected_owner = s.owner_principal_id AND status = 'pending' AND expires_at > unixepoch())
 		ORDER BY 1, 2`, cutoff)
 	if err != nil {
 		return change, err
@@ -115,7 +119,7 @@ func (g *Gate) prepareHTTPLeaseRemoval(ctx context.Context, tx *sql.Tx, view *ma
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := removeHTTPLeaseResources(ctx, tx, op.id, name, services[name]); err != nil {
+		if err := removeHTTPLeaseResources(ctx, tx, op.id, name, services[name], expiring); err != nil {
 			return change, apiUnavailable()
 		}
 	}
@@ -123,7 +127,7 @@ func (g *Gate) prepareHTTPLeaseRemoval(ctx context.Context, tx *sql.Tx, view *ma
 	return g.finishHTTPChange(ctx, tx, view, change, op)
 }
 
-func removeHTTPLeaseResources(ctx context.Context, tx *sql.Tx, revision int64, name string, backends []string) error {
+func removeHTTPLeaseResources(ctx context.Context, tx *sql.Tx, revision int64, name string, backends []string, expiring bool) error {
 	s, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
 	if err != nil {
 		return err
@@ -138,6 +142,17 @@ func removeHTTPLeaseResources(ctx context.Context, tx *sql.Tx, revision int64, n
 	case "independent":
 		if len(backends) != 1 || backends[0] != "" {
 			return errors.New("independent service lease has an invalid resource")
+		}
+		if expiring {
+			var nominatedRecovery bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM service_successors n JOIN principals p ON p.id = n.nominated_by
+				WHERE n.service_name = ? AND n.nominated_by = ? AND p.status != 'active')`, s.name, s.owner).Scan(&nominatedRecovery); err != nil {
+				return err
+			}
+			if nominatedRecovery {
+				_, err := tx.ExecContext(ctx, "UPDATE services SET principal_suspended = 1 WHERE name = ?", name)
+				return err
+			}
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE http_registrations SET deleting = 1 WHERE name = ?", name)
 		return err

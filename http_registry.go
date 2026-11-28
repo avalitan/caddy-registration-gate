@@ -16,19 +16,19 @@ import (
 )
 
 type httpService struct {
-	name, owner, kind, mode, listener, hostname string
-	revision                                    int64
-	source, host, protocol, dials, status       string
-	port                                        int
-	deleting, deleteWhenEmpty                   bool
-	template, emptyPolicy                       string
-	managementDenied, routingDisabled           bool
+	name, owner, kind, mode, listener, hostname            string
+	revision                                               int64
+	source, host, protocol, dials, status                  string
+	port                                                   int
+	deleting, deleteWhenEmpty                              bool
+	template, emptyPolicy                                  string
+	managementDenied, routingDisabled, contributionsPaused bool
 }
 
 const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, s.mode, s.listener_name,
 	COALESCE(s.hostname, ''), s.revision, COALESCE(r.source, ''), COALESCE(r.host, ''),
 	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
-	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), s.management_denied, s.routing_disabled
+	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 	LEFT JOIN shared_http_services sh ON sh.name = s.name
 	LEFT JOIN http_operations o ON o.id = s.revision AND (o.name = s.name OR o.name = '')`
@@ -38,7 +38,7 @@ type rowScanner interface{ Scan(...any) error }
 func readHTTPService(row rowScanner) (httpService, error) {
 	var s httpService
 	err := row.Scan(&s.name, &s.owner, &s.kind, &s.mode, &s.listener, &s.hostname, &s.revision,
-		&s.source, &s.host, &s.protocol, &s.dials, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled)
+		&s.source, &s.host, &s.protocol, &s.dials, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled, &s.contributionsPaused)
 	return s, err
 }
 
@@ -47,21 +47,22 @@ func (s httpService) access() resourceAccess {
 	if s.kind == "tcp" {
 		route = string(l4TCP)
 	}
-	return resourceAccess{name: s.name, serviceOwner: s.owner, shared: s.mode == "shared", route: route, listener: s.listener, managementDenied: s.managementDenied}
+	return resourceAccess{name: s.name, serviceOwner: s.owner, shared: s.mode == "shared", route: route, listener: s.listener, managementDenied: s.managementDenied, contributionsPaused: s.contributionsPaused}
 }
 
 type serviceResponse struct {
-	Name             string            `json:"name"`
-	Hostname         string            `json:"hostname"`
-	Revision         int64             `json:"revision"`
-	Status           string            `json:"status"`
-	Deleting         bool              `json:"deleting,omitempty"`
-	ManagementDenied bool              `json:"management_denied,omitempty"`
-	RoutingDisabled  bool              `json:"routing_disabled,omitempty"`
-	Mode             string            `json:"mode,omitempty"`
-	Template         string            `json:"template,omitempty"`
-	EmptyPolicy      string            `json:"empty_policy,omitempty"`
-	Upstream         *upstreamResponse `json:"upstream,omitempty"`
+	Name                string            `json:"name"`
+	Hostname            string            `json:"hostname"`
+	Revision            int64             `json:"revision"`
+	Status              string            `json:"status"`
+	Deleting            bool              `json:"deleting,omitempty"`
+	ManagementDenied    bool              `json:"management_denied,omitempty"`
+	ContributionsPaused bool              `json:"contributions_paused,omitempty"`
+	RoutingDisabled     bool              `json:"routing_disabled,omitempty"`
+	Mode                string            `json:"mode,omitempty"`
+	Template            string            `json:"template,omitempty"`
+	EmptyPolicy         string            `json:"empty_policy,omitempty"`
+	Upstream            *upstreamResponse `json:"upstream,omitempty"`
 }
 
 type upstreamResponse struct {
@@ -73,7 +74,7 @@ type upstreamResponse struct {
 
 func (s httpService) response() serviceResponse {
 	result := serviceResponse{Name: s.name, Hostname: s.hostname, Revision: s.revision, Status: s.status, Deleting: s.deleting,
-		ManagementDenied: s.managementDenied, RoutingDisabled: s.routingDisabled}
+		ManagementDenied: s.managementDenied, RoutingDisabled: s.routingDisabled, ContributionsPaused: s.contributionsPaused}
 	if s.mode == "shared" {
 		result.Mode, result.Template, result.EmptyPolicy = s.mode, s.template, s.emptyPolicy
 	} else {
@@ -100,7 +101,7 @@ func lastHTTPOperation(ctx context.Context, query registryQuery) (httpOperation,
 
 func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHTTPView) ([]any, []normalizedHTTPRegistration, error) {
 	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL)
-		AND COALESCE(r.deleting, sh.deleting) = 0 AND s.routing_disabled = 0 ORDER BY s.name`)
+		AND COALESCE(r.deleting, sh.deleting) = 0 AND s.routing_disabled = 0 AND s.principal_suspended = 0 ORDER BY s.name`)
 	if err != nil {
 		return nil, nil, err
 	}

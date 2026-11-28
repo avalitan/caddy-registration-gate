@@ -237,6 +237,57 @@ CREATE TABLE revocations (
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX revocations_by_target ON revocations(scope, trust_domain, target);
+`, `
+ALTER TABLE services ADD COLUMN contributions_paused INTEGER NOT NULL DEFAULT 0 CHECK (contributions_paused IN (0, 1));
+ALTER TABLE services ADD COLUMN principal_suspended INTEGER NOT NULL DEFAULT 0 CHECK (principal_suspended IN (0, 1));
+
+-- Recover the provenance of existing principal-only route suspensions. Keep
+-- explicit or ambiguous service-level restrictions in place.
+UPDATE services AS s SET principal_suspended = 1, routing_disabled = 0,
+    management_denied = EXISTS (SELECT 1 FROM revocations m WHERE m.scope = 'service'
+        AND m.target = s.name AND m.action = 'deny_management')
+WHERE s.routing_disabled = 1
+    AND EXISTS (SELECT 1 FROM revocations r WHERE r.scope = 'principal' AND r.action = 'suspend'
+        AND r.target = s.owner_principal_id AND r.revision = s.revision)
+    AND NOT EXISTS (SELECT 1 FROM revocations d WHERE d.scope = 'service'
+        AND d.target = s.name AND d.action = 'disable');
+
+CREATE TABLE takeover_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_name TEXT NOT NULL,
+    expected_owner TEXT NOT NULL REFERENCES principals(id),
+    service_revision INTEGER NOT NULL REFERENCES http_operations(id),
+    requester TEXT NOT NULL REFERENCES principals(id),
+    trust_domain TEXT NOT NULL,
+    spki BLOB NOT NULL CHECK (length(spki) = 32),
+    certificate BLOB NOT NULL CHECK (length(certificate) = 32),
+    issuer BLOB NOT NULL CHECK (length(issuer) = 32),
+    expires_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'stale')),
+    decision TEXT NOT NULL DEFAULT '',
+    result_revision INTEGER REFERENCES http_operations(id),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX takeover_requests_by_service ON takeover_requests(service_name, status, id);
+
+CREATE TABLE service_successors (
+    service_name TEXT PRIMARY KEY REFERENCES services(name) ON DELETE CASCADE,
+    nominated_by TEXT NOT NULL REFERENCES principals(id),
+    successor TEXT NOT NULL REFERENCES principals(id),
+    delay_seconds INTEGER NOT NULL CHECK (delay_seconds BETWEEN 1 AND 2592000),
+    contributions TEXT NOT NULL CHECK (contributions IN ('', 'retain', 'pause')),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE takeover_transfers (
+    revision INTEGER PRIMARY KEY REFERENCES http_operations(id),
+    service_name TEXT NOT NULL,
+    previous_owner TEXT NOT NULL REFERENCES principals(id),
+    successor TEXT NOT NULL REFERENCES principals(id),
+    method TEXT NOT NULL,
+    contributions TEXT NOT NULL,
+    request_id TEXT NOT NULL
+) STRICT;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

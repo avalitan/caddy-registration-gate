@@ -44,6 +44,7 @@ type Gate struct {
 	BootstrapCertificates  []BootstrapCertificate  `json:"bootstrap_certificates,omitempty"`
 	IdentityPolicies       []IdentityRule          `json:"identity_policies,omitempty"`
 	AuditRetention         caddy.Duration          `json:"audit_retention,omitempty"`
+	AutomaticSuccession    bool                    `json:"automatic_succession,omitempty"`
 	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`

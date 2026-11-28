@@ -97,6 +97,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 		return h.serveAdministration(w, r, identity, path)
 	}
 	name, named := strings.CutPrefix(path, "/api/v1/services/")
+	if service, takeover := strings.CutSuffix(name, "/takeover"); named && takeover && configName.MatchString(service) {
+		return h.serveTakeover(w, r, identity, service)
+	}
 	service, instance, backend := strings.Cut(name, "/backends/")
 	if named && (!configName.MatchString(service) || (backend && !configName.MatchString(instance))) {
 		return apiNotFound()
@@ -315,7 +318,7 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	var mode, serviceType string
 	var revision int64
 	err := store.db.QueryRowContext(r.Context(), `
-		SELECT owner_principal_id, service_type, mode, listener_name, revision, management_denied
+		SELECT owner_principal_id, service_type, mode, listener_name, revision, (management_denied OR principal_suspended)
 		FROM services WHERE name = ?`, name).Scan(&target.serviceOwner, &serviceType, &mode, &target.listener, &revision, &target.managementDenied)
 	policy := h.gate.authorization
 	var operation string

@@ -406,7 +406,10 @@ func markEmptySharedHTTPService(ctx context.Context, tx *sql.Tx, s *httpService)
 	}
 	var empty, pinned bool
 	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM backends WHERE service_name = ?),
-		EXISTS (SELECT 1 FROM config_snapshot_pins)`, s.name).Scan(&empty, &pinned); err != nil {
+		EXISTS (SELECT 1 FROM config_snapshot_pins)
+		OR EXISTS (SELECT 1 FROM service_successors WHERE service_name = ?)
+		OR EXISTS (SELECT 1 FROM takeover_requests WHERE service_name = ? AND expected_owner = ?
+			AND status = 'pending' AND expires_at > unixepoch())`, s.name, s.name, s.name, s.owner).Scan(&empty, &pinned); err != nil {
 		return err
 	}
 	// All recovery snapshots cover the complete managed anchor. Defer

@@ -81,9 +81,9 @@ func (g *Gate) visibleHTTPLeases(ctx context.Context, tx *sql.Tx, identity authe
 		LEFT JOIN backends b ON b.service_name = l.service_name AND b.instance_name = l.backend_name
 		LEFT JOIN shared_http_backends h ON h.service_name = b.service_name AND h.instance_name = b.instance_name
 		JOIN http_operations o ON o.id = COALESCE(h.revision, s.revision)
-		WHERE l.renewer_principal_id = ? AND s.service_type = 'http' AND o.status = 'applied' AND s.management_denied = 0 AND s.routing_disabled = 0
+		WHERE l.renewer_principal_id = ? AND s.service_type = 'http' AND o.status = 'applied' AND s.management_denied = 0 AND s.routing_disabled = 0 AND s.principal_suspended = 0
 			AND ((l.backend_name IS NULL AND s.mode = 'independent' AND r.deleting = 0)
-			OR (l.backend_name IS NOT NULL AND s.mode = 'shared' AND sh.deleting = 0 AND b.status = 'active' AND b.management_denied = 0 AND h.revision IS NOT NULL))
+			OR (l.backend_name IS NOT NULL AND s.mode = 'shared' AND sh.deleting = 0 AND b.status = 'active' AND (s.contributions_paused = 0 OR b.owner_principal_id = s.owner_principal_id) AND b.management_denied = 0 AND h.revision IS NOT NULL))
 		ORDER BY l.service_name, l.backend_name`, identity.principalID)
 	if err != nil {
 		return nil, err

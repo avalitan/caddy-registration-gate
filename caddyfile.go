@@ -67,6 +67,11 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.Errf("audit_retention must be a positive duration")
 			}
 			gate.AuditRetention = caddy.Duration(retention)
+		case "automatic_succession":
+			if gate.AutomaticSuccession || d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			gate.AutomaticSuccession = true
 		case "shared_http_templates":
 			names := d.RemainingArgs()
 			if len(names) == 0 {

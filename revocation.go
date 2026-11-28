@@ -325,7 +325,7 @@ func principalRouteTargets(ctx context.Context, tx *sql.Tx, principal string) ([
 	rows, err := tx.QueryContext(ctx, `
 		SELECT s.name, '' FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 		LEFT JOIN shared_http_services h ON h.name = s.name
-		WHERE s.owner_principal_id = ? AND s.routing_disabled = 0 AND COALESCE(r.deleting, h.deleting) = 0
+		WHERE s.owner_principal_id = ? AND s.routing_disabled = 0 AND s.principal_suspended = 0 AND COALESCE(r.deleting, h.deleting) = 0
 		UNION SELECT b.service_name, b.instance_name FROM backends b JOIN services s ON s.name = b.service_name
 		JOIN shared_http_backends h ON h.service_name = b.service_name AND h.instance_name = b.instance_name
 		WHERE b.owner_principal_id = ? AND b.status = 'active' AND s.owner_principal_id != ?`, principal, principal, principal)
@@ -382,6 +382,10 @@ func revokeHTTPRoute(ctx context.Context, tx *sql.Tx, revision int64, action str
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE shared_http_services SET deleting = 1 WHERE name = ?`, service.name)
+			return err
+		}
+		if action == "suspend" {
+			_, err := tx.ExecContext(ctx, "UPDATE services SET principal_suspended = 1 WHERE name = ?", service.name)
 			return err
 		}
 		_, err := tx.ExecContext(ctx, "UPDATE services SET management_denied = 1, routing_disabled = 1 WHERE name = ?", service.name)
