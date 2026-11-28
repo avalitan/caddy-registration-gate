@@ -13,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/gofrs/flock"
+	"golang.org/x/time/rate"
 	_ "modernc.org/sqlite"
 )
 
@@ -33,6 +34,8 @@ type desiredStore struct {
 	db               *sql.DB
 	lock             *flock.Flock
 	httpMu           sync.Mutex
+	auditDenials     *rate.Limiter
+	adminReads       *rate.Limiter
 	lastLeaseCleanup time.Time // guarded by httpMu
 }
 
@@ -133,7 +136,7 @@ func openDesiredStore(path string, scope storeScope) (_ *desiredStore, err error
 	if err := db.QueryRowContext(ctx, "SELECT singleton FROM store_scope").Scan(&singleton); err != nil {
 		return nil, fmt.Errorf("initialize SQLite WAL reader state: %w", err)
 	}
-	return &desiredStore{path: path, scope: scope, db: db, lock: lock}, nil
+	return &desiredStore{path: path, scope: scope, db: db, lock: lock, auditDenials: rate.NewLimiter(2, 20), adminReads: rate.NewLimiter(2, 10)}, nil
 }
 
 func (s *desiredStore) Destruct() error {

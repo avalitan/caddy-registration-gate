@@ -57,6 +57,16 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.Errf("reconcile_interval must be a positive duration")
 			}
 			gate.ReconcileInterval = caddy.Duration(interval)
+		case "audit_retention":
+			var value string
+			if gate.AuditRetention != 0 || !d.AllArgs(&value) {
+				return nil, d.ArgErr()
+			}
+			retention, err := caddy.ParseDuration(value)
+			if err != nil || retention <= 0 {
+				return nil, d.Errf("audit_retention must be a positive duration")
+			}
+			gate.AuditRetention = caddy.Duration(retention)
 		case "shared_http_templates":
 			names := d.RemainingArgs()
 			if len(names) == 0 {

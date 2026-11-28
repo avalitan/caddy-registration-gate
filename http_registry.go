@@ -404,8 +404,12 @@ func (g *Gate) checkHTTPWriter(ctx context.Context, tx *sql.Tx, store *desiredSt
 }
 
 func beginHTTPChange(ctx context.Context, tx *sql.Tx, name, action string, previous int64, activeHash string) (httpOperation, error) {
-	result, err := tx.ExecContext(ctx, `INSERT INTO http_operations (name, action, previous_revision, prior_hash, desired_hash, status, created_at)
-		VALUES (?, ?, ?, ?, '', 'pending', ?)`, name, action, previous, activeHash, time.Now().Unix())
+	var requestID string
+	if event := requestAudit(ctx); event != nil {
+		requestID = event.ID
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO http_operations (name, action, previous_revision, prior_hash, desired_hash, status, created_at, request_id)
+		VALUES (?, ?, ?, ?, '', 'pending', ?, ?)`, name, action, previous, activeHash, time.Now().Unix(), requestID)
 	if err != nil {
 		return httpOperation{}, err
 	}
@@ -443,6 +447,9 @@ func (g *Gate) finishHTTPChange(ctx context.Context, tx *sql.Tx, view *managedHT
 	}
 	if err := tx.Commit(); err != nil {
 		return prepared, apiUnavailable()
+	}
+	if event := requestAudit(ctx); event != nil {
+		event.Revision = op.id
 	}
 	prepared.service.status = "pending"
 	return prepared, nil

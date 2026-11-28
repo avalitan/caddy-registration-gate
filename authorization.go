@@ -29,6 +29,7 @@ const (
 	credentialRetire  permission = "credential:retire"
 	adminTakeover     permission = "admin:takeover"
 	adminRevoke       permission = "admin:revoke"
+	adminDiagnostics  permission = "admin:diagnostics"
 )
 
 type permissionRequirements struct {
@@ -40,13 +41,14 @@ var permissionRules = map[permission]permissionRequirements{
 	serviceCreate: {}, serviceRead: {}, serviceManage: {}, serviceDelegate: {},
 	backendContribute: {}, backendManageOwn: {}, listenerAssign: {},
 	credentialEnroll: {}, credentialRetire: {},
-	listenerCreate: {san: "cap:listener-create", namedResource: true},
-	l4TCP:          {san: "cap:l4-tcp", namedResource: true},
-	l4TLS:          {san: "cap:l4-tls", namedResource: true},
-	l4SSH:          {san: "cap:ssh", namedResource: true},
-	configAdvanced: {san: "profile:advanced"},
-	adminTakeover:  {san: "cap:admin-takeover", namedResource: true},
-	adminRevoke:    {san: "cap:admin-revoke", namedResource: true},
+	listenerCreate:   {san: "cap:listener-create", namedResource: true},
+	l4TCP:            {san: "cap:l4-tcp", namedResource: true},
+	l4TLS:            {san: "cap:l4-tls", namedResource: true},
+	l4SSH:            {san: "cap:ssh", namedResource: true},
+	configAdvanced:   {san: "profile:advanced"},
+	adminTakeover:    {san: "cap:admin-takeover", namedResource: true},
+	adminRevoke:      {san: "cap:admin-revoke", namedResource: true},
+	adminDiagnostics: {san: "cap:admin-diagnostics", namedResource: true},
 }
 
 // AuthorizationRule is an administrator decision for a trust domain, capability,

@@ -23,6 +23,9 @@ func readJSONObject(w http.ResponseWriter, r *http.Request) (map[string]any, *ap
 	if err != nil || mediaType != "application/json" || (charset != "" && !strings.EqualFold(charset, "utf-8")) {
 		return nil, invalidInput("content type must be application/json with UTF-8 encoding")
 	}
+	if wrapped, ok := w.(*auditResponse); ok {
+		w = wrapped.ResponseWriter
+	}
 	reader := http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
 	defer reader.Close()
 	data, err := io.ReadAll(reader)

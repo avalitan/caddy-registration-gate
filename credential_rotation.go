@@ -134,6 +134,9 @@ func (h *Handler) activateEnrollment(w http.ResponseWriter, r *http.Request) *ap
 	if !h.allowAPIMutation(w) {
 		return rateLimitProblem()
 	}
+	if problem := h.beginRequestAudit(r); problem != nil {
+		return problem
+	}
 	body, problem := readJSONObject(w, r)
 	if problem != nil {
 		return problem
@@ -218,6 +221,9 @@ func (h *Handler) activateEnrollment(w http.ResponseWriter, r *http.Request) *ap
 	}
 	if err := tx.Commit(); err != nil {
 		return apiUnavailable()
+	}
+	if event := requestAudit(ctx); event != nil {
+		event.setActor(active)
 	}
 	writeAPIJSON(w, http.StatusOK, struct {
 		Status       string `json:"status"`

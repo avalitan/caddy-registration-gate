@@ -43,6 +43,7 @@ type Gate struct {
 	BootstrapCredentials   map[string][]string     `json:"bootstrap_credentials,omitempty"`
 	BootstrapCertificates  []BootstrapCertificate  `json:"bootstrap_certificates,omitempty"`
 	IdentityPolicies       []IdentityRule          `json:"identity_policies,omitempty"`
+	AuditRetention         caddy.Duration          `json:"audit_retention,omitempty"`
 	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`
@@ -70,6 +71,9 @@ func (*Gate) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *Gate) Provision(ctx caddy.Context) error {
+	if g.AuditRetention < 0 {
+		return fmt.Errorf("audit_retention must be positive when set")
+	}
 	if err := g.ConfigGuard.Check(hasCaddyHTTPHandler); err != nil {
 		return fmt.Errorf("config_guard: %w", err)
 	}

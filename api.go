@@ -1,6 +1,7 @@
 package registrationgate
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -43,8 +44,15 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	requestID := rand.Text()
 	w.Header().Set("X-Request-ID", requestID)
 	w.Header().Set("Cache-Control", "no-store")
+	event := auditForRequest(r, requestID)
+	event.store = h.gate.store.Load()
+	r = r.WithContext(context.WithValue(r.Context(), auditContextKey{}, event))
+	captured := &auditResponse{ResponseWriter: w}
+	w = captured
+	defer func() { h.completeRequestAudit(event, captured.status) }()
 	if r.URL.EscapedPath() == activationPath {
 		if problem := h.activateEnrollment(w, r); problem != nil {
+			event.Outcome = problem.code
 			h.writeProblem(w, requestID, problem)
 		}
 		return
@@ -55,10 +63,16 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errUnauthenticated) {
 			problem = &apiProblem{http.StatusUnauthorized, "unauthenticated", "an active client credential is required"}
 		}
+		if event.Action == "" {
+			event.Action = "authentication"
+		}
+		event.Outcome = problem.code
 		h.writeProblem(w, requestID, problem)
 		return
 	}
+	event.setActor(identity)
 	if problem := h.dispatchAPI(w, r, identity); problem != nil {
+		event.Outcome = problem.code
 		h.writeProblem(w, requestID, problem)
 	}
 }
@@ -76,6 +90,9 @@ func (h *Handler) writeProblem(w http.ResponseWriter, requestID string, problem 
 
 func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
 	path := r.URL.EscapedPath()
+	if path == diagnosticsPath || path == auditPath {
+		return h.serveAdministration(w, r, identity, path)
+	}
 	name, named := strings.CutPrefix(path, "/api/v1/services/")
 	service, instance, backend := strings.Cut(name, "/backends/")
 	if named && (!configName.MatchString(service) || (backend && !configName.MatchString(instance))) {
@@ -129,6 +146,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	}
 	if !h.allowAPIMutation(w) {
 		return rateLimitProblem()
+	}
+	if problem := h.beginRequestAudit(r); problem != nil {
+		return problem
 	}
 	if path == enrollmentPath {
 		return h.beginEnrollment(w, r, identity)

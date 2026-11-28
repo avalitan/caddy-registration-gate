@@ -24,8 +24,18 @@ func (g *Gate) expireHTTPLeases(ctx context.Context, store *desiredStore, client
 		store.lastLeaseCleanup = now
 		return nil
 	}
-	if _, problem := g.applyHTTPChange(ctx, store, client, view, change); problem != nil {
+	event := requestAudit(ctx)
+	if event != nil {
+		event.Action = "lease_cleanup"
+	}
+	applied, problem := g.applyHTTPChange(ctx, store, client, view, change)
+	if problem != nil {
 		return fmt.Errorf("apply lease expiry: %s", problem.code)
+	}
+	if applied {
+		markReconciliation(ctx, "revision_applied")
+	} else {
+		markReconciliation(ctx, "pending")
 	}
 	return nil
 }

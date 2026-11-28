@@ -203,6 +203,23 @@ CREATE TABLE credential_enrollments (
 ) STRICT;
 CREATE INDEX credential_enrollments_by_expiry ON credential_enrollments(expires_at);
 CREATE INDEX credential_enrollments_by_sponsor ON credential_enrollments(trust_domain, sponsor_spki);
+`, `
+ALTER TABLE http_operations ADD COLUMN request_id TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    credential_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    http_status INTEGER NOT NULL,
+    revision INTEGER NOT NULL
+) STRICT;
+CREATE INDEX audit_events_by_time ON audit_events(created_at);
+CREATE INDEX audit_events_by_request ON audit_events(request_id);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

@@ -2,6 +2,7 @@ package registrationgate
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,9 @@ import (
 )
 
 const defaultReconcileInterval = 30 * time.Second
+
+var errReconcileRejected = errors.New("Caddy rejected reconciliation")
+var errReconcileObservation = errors.New("Caddy configuration observation failed")
 
 func (g *Gate) runHTTPReconciler(ctx context.Context, store *desiredStore) {
 	defer func() {
@@ -38,16 +42,56 @@ func (g *Gate) runHTTPReconciler(ctx context.Context, store *desiredStore) {
 		}
 		// Each pass has a deadline of its own. Stop can be called by the very
 		// reload this pass initiated, before the Admin API acknowledges it.
-		pass, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		deadline, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		event := &auditRequest{ID: rand.Text(), Action: "reconciliation", store: store}
+		pass := context.WithValue(deadline, auditContextKey{}, event)
 		err := g.reconcileHTTP(pass, store, client)
 		cancel()
 		if err == nil {
 			lastError = ""
-		} else if err.Error() != lastError {
-			lastError = err.Error()
-			g.logger.Warn("reconcile managed HTTP routes", "error", err)
+		} else {
+			code := reconciliationCode(err)
+			if code != lastError || event.recovery != "" {
+				event.Outcome = code
+			}
+			lastError = code
+		}
+		if event.Outcome != "" {
+			g.reportReconciliation(*event)
+		}
+		if event.recovery != "" {
+			recovery := *event
+			recovery.Action, recovery.Outcome = "recovery", event.recovery
+			g.reportReconciliation(recovery)
 		}
 		timer.Reset(interval)
+	}
+}
+
+func reconciliationCode(err error) string {
+	switch {
+	case errors.Is(err, errManagedConflict):
+		return "config_conflict"
+	case errors.Is(err, errForbidden):
+		return "policy_denied"
+	case errors.Is(err, errReconcileObservation):
+		return "observation_failed"
+	case errors.Is(err, errReconcileRejected):
+		return "apply_rejected"
+	default:
+		return "reconciliation_failed"
+	}
+}
+
+func (g *Gate) reportReconciliation(event auditRequest) {
+	err := g.publishAudit(event)
+	g.logger.Info("registration reconciliation", "request_id", event.ID, "action", event.Action,
+		"outcome", event.Outcome, "revision", event.Revision, "stored", err == nil)
+}
+
+func markReconciliation(ctx context.Context, outcome string) {
+	if event := requestAudit(ctx); event != nil {
+		event.Outcome = outcome
 	}
 }
 
@@ -61,9 +105,12 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	if err != nil {
 		return fmt.Errorf("read operation journal: %w", err)
 	}
+	if event := requestAudit(ctx); event != nil {
+		event.Revision = op.id
+	}
 	view, err := g.readManagedHTTP(ctx, client)
 	if err != nil {
-		return err
+		return errors.Join(errReconcileObservation, err)
 	}
 	if g.store.Load() != store {
 		return nil
@@ -109,7 +156,11 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	case err != nil && !errors.Is(err, errManagedConflict) && !errors.Is(err, errForbidden):
 		return err
 	case err == nil && view.activeHash == op.desired:
-		return g.confirmHTTPChange(ctx, store, svc, "applied")
+		if err := g.confirmHTTPChange(ctx, store, svc, "applied"); err != nil {
+			return err
+		}
+		markReconciliation(ctx, "already_active")
+		return nil
 	case err == nil:
 		status, applyErr := view.apply(ctx, client, routes)
 		if applyErr != nil {
@@ -121,11 +172,16 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 		}
 		if status >= 200 && status < 300 {
 			if unresolved {
-				return g.confirmHTTPChange(ctx, store, svc, "applied")
+				if err := g.confirmHTTPChange(ctx, store, svc, "applied"); err != nil {
+					return err
+				}
+				markReconciliation(ctx, "revision_applied")
+				return nil
 			}
+			markReconciliation(ctx, "drift_repaired")
 			return nil
 		}
-		err = fmt.Errorf("Caddy rejected revision %d with HTTP %d", op.id, status)
+		err = fmt.Errorf("%w for revision %d with HTTP %d", errReconcileRejected, op.id, status)
 	}
 	if !unresolved {
 		return err
@@ -137,6 +193,9 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 	}
 	if op.name == "" || op.expiresBackends {
 		// An older snapshot can contain a route or backend this revision withdrew.
+		if event := requestAudit(ctx); event != nil {
+			event.recovery = "withheld_for_withdrawal"
+		}
 		return err
 	}
 
@@ -150,7 +209,17 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 		// A later pass can validate and acknowledge the observed revision.
 		return err
 	}
-	return errors.Join(err, g.recoverHTTP(ctx, store, client, view, op))
+	needed := view.activeHash != op.before
+	recoveryErr := g.recoverHTTP(ctx, store, client, view, op)
+	if event := requestAudit(ctx); event != nil {
+		switch {
+		case recoveryErr != nil:
+			event.recovery = "restore_failed"
+		case !needed:
+			event.recovery = "last_applied_preserved"
+		}
+	}
+	return errors.Join(err, recoveryErr)
 }
 
 func (g *Gate) readManagedHTTP(ctx context.Context, client *http.Client) (*managedHTTPView, error) {
@@ -210,6 +279,9 @@ func (g *Gate) recoverHTTP(ctx context.Context, store *desiredStore, client *htt
 	}
 	if status < 200 || status >= 300 {
 		return fmt.Errorf("restore last applied revision: Caddy returned HTTP %d", status)
+	}
+	if event := requestAudit(ctx); event != nil {
+		event.recovery = "last_applied_restored"
 	}
 	return nil
 }
