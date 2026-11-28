@@ -146,8 +146,10 @@ func (g *Gate) resolveCredential(ctx context.Context, query registryQuery, key c
 		    ON a.trust_domain = c.trust_domain AND a.spki_sha256 = c.spki_sha256
 		    AND a.certificate_sha256 = ? AND a.scope_kind = 'credential' AND a.scope_name = '*'
 		WHERE c.trust_domain = ? AND c.spki_sha256 = ?
-		  AND t.enabled = 1 AND c.status = 'active' AND p.status = 'active'`,
-		key.fingerprint[:], key.credential.domain, key.credential.spki[:]).Scan(&principalID, &enrolled, &approved, &revoked)
+		  AND t.enabled = 1 AND c.status = 'active' AND p.status = 'active'
+		  AND NOT EXISTS (SELECT 1 FROM revocations r WHERE r.scope = 'certificate'
+		    AND r.trust_domain = c.trust_domain AND r.target = lower(hex(?)))`,
+		key.fingerprint[:], key.credential.domain, key.credential.spki[:], key.fingerprint[:]).Scan(&principalID, &enrolled, &approved, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return authenticatedIdentity{}, errUnauthenticated
 	}

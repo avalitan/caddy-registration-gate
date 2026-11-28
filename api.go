@@ -90,6 +90,9 @@ func (h *Handler) writeProblem(w http.ResponseWriter, requestID string, problem 
 
 func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
 	path := r.URL.EscapedPath()
+	if path == revocationPath {
+		return h.serveRevocation(w, r, identity)
+	}
 	if path == diagnosticsPath || path == auditPath {
 		return h.serveAdministration(w, r, identity, path)
 	}
@@ -312,8 +315,8 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	var mode, serviceType string
 	var revision int64
 	err := store.db.QueryRowContext(r.Context(), `
-		SELECT owner_principal_id, service_type, mode, listener_name, revision
-		FROM services WHERE name = ?`, name).Scan(&target.serviceOwner, &serviceType, &mode, &target.listener, &revision)
+		SELECT owner_principal_id, service_type, mode, listener_name, revision, management_denied
+		FROM services WHERE name = ?`, name).Scan(&target.serviceOwner, &serviceType, &mode, &target.listener, &revision, &target.managementDenied)
 	policy := h.gate.authorization
 	var operation string
 	switch {

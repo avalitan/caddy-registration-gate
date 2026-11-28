@@ -27,7 +27,8 @@ func TestDesiredStorePersistsAndExposesLeases(t *testing.T) {
 INSERT INTO principals VALUES ('p1', 'active', 100, NULL);
 INSERT INTO services(name, owner_principal_id, service_type, mode, listener_name, revision)
 VALUES ('site', 'p1', 'http', 'shared', 'https', 1);
-INSERT INTO backends VALUES ('site', 'one', 'p1', 'explicit', '192.0.2.1', 8080, 'active');
+INSERT INTO backends(service_name, instance_name, owner_principal_id, address_source, address, port, status)
+VALUES ('site', 'one', 'p1', 'explicit', '192.0.2.1', 8080, 'active');
 INSERT INTO leases VALUES ('site', 'one', 'p1', 200, 100, 'default');
 INSERT INTO leases VALUES ('site', NULL, 'p1', 300, 100, 'default');`)
 

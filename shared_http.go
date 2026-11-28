@@ -19,30 +19,33 @@ var sharedHTTPTemplates = map[string]sharedHTTPTemplate{
 }
 
 type normalizedHTTPBackend struct {
-	Name        string          `json:"name"`
-	Owner       string          `json:"owner"`
-	Revision    int64           `json:"revision"`
-	Host        string          `json:"host"`
-	Source      string          `json:"source"`
-	Port        int             `json:"port"`
-	Dials       json.RawMessage `json:"dials"`
-	MaxRequests int             `json:"max_requests,omitempty"`
+	managementDenied bool
+	routingDisabled  bool
+	Name             string          `json:"name"`
+	Owner            string          `json:"owner"`
+	Revision         int64           `json:"revision"`
+	Host             string          `json:"host"`
+	Source           string          `json:"source"`
+	Port             int             `json:"port"`
+	Dials            json.RawMessage `json:"dials"`
+	MaxRequests      int             `json:"max_requests,omitempty"`
 }
 
 const sharedBackendSelect = `SELECT b.instance_name, b.owner_principal_id, h.revision, b.address, b.address_source,
-	b.port, h.dials, h.max_requests FROM backends b JOIN shared_http_backends h USING (service_name, instance_name)
-	WHERE b.service_name = ? AND b.status = 'active'`
+	b.port, h.dials, h.max_requests, b.management_denied, b.status = 'disabled'
+	FROM backends b JOIN shared_http_backends h USING (service_name, instance_name)
+	WHERE b.service_name = ?`
 
 func readSharedBackend(row rowScanner) (normalizedHTTPBackend, error) {
 	var b normalizedHTTPBackend
 	var dials string
-	err := row.Scan(&b.Name, &b.Owner, &b.Revision, &b.Host, &b.Source, &b.Port, &dials, &b.MaxRequests)
+	err := row.Scan(&b.Name, &b.Owner, &b.Revision, &b.Host, &b.Source, &b.Port, &dials, &b.MaxRequests, &b.managementDenied, &b.routingDisabled)
 	b.Dials = json.RawMessage(dials)
 	return b, err
 }
 
 func readSharedBackends(ctx context.Context, tx *sql.Tx, name string) ([]normalizedHTTPBackend, error) {
-	rows, err := tx.QueryContext(ctx, sharedBackendSelect+" ORDER BY b.instance_name", name)
+	rows, err := tx.QueryContext(ctx, sharedBackendSelect+" AND b.status = 'active' ORDER BY b.instance_name", name)
 	if err != nil {
 		return nil, err
 	}

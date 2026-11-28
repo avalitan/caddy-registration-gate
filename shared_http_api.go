@@ -160,18 +160,21 @@ type backendMutation struct {
 }
 
 type backendResponse struct {
-	Name        string           `json:"name"`
-	Service     string           `json:"service"`
-	Revision    int64            `json:"revision"`
-	Status      string           `json:"status"`
-	Upstream    upstreamResponse `json:"upstream"`
-	MaxRequests int              `json:"max_requests,omitempty"`
+	Name             string           `json:"name"`
+	Service          string           `json:"service"`
+	Revision         int64            `json:"revision"`
+	Status           string           `json:"status"`
+	Upstream         upstreamResponse `json:"upstream"`
+	MaxRequests      int              `json:"max_requests,omitempty"`
+	ManagementDenied bool             `json:"management_denied,omitempty"`
+	RoutingDisabled  bool             `json:"routing_disabled,omitempty"`
 }
 
 func (b normalizedHTTPBackend) response(service, status string) backendResponse {
 	return backendResponse{
 		Name: b.Name, Service: service, Revision: b.Revision, Status: status,
 		Upstream: upstreamResponse{b.Source, b.Host, b.Port, "http"}, MaxRequests: b.MaxRequests,
+		ManagementDenied: b.managementDenied, RoutingDisabled: b.routingDisabled,
 	}
 }
 
@@ -202,6 +205,7 @@ func (h *Handler) getHTTPBackend(w http.ResponseWriter, r *http.Request, identit
 	}
 	target := s.access()
 	target.backendOwner = b.Owner
+	target.managementDenied = false
 	if !h.gate.authorization.allows(identity, backendManageOwn, target) &&
 		!h.gate.authorization.allows(identity, backendContribute, target) {
 		return apiNotFound()
@@ -309,6 +313,7 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 	}
 	target := s.access()
 	target.backendOwner = b.Owner
+	target.managementDenied = target.managementDenied || b.managementDenied
 	action := backendManageOwn
 	if create {
 		action = backendContribute

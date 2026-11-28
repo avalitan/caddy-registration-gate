@@ -136,6 +136,7 @@ type resourceAccess struct {
 	route                        string
 	listener                     string
 	advanced                     bool
+	managementDenied             bool
 }
 
 // authorize checks the credential through the store's connection pool. A caller
@@ -153,6 +154,12 @@ func (g *Gate) authorize(r *http.Request, action permission, target resourceAcce
 }
 
 func (p authorizationPolicy) allows(identity authenticatedIdentity, action permission, target resourceAccess) bool {
+	if target.managementDenied {
+		switch action {
+		case serviceManage, serviceDelegate, backendContribute, backendManageOwn:
+			return false
+		}
+	}
 	if !p.permits(identity, action, target.name) || !identity.satisfiesIdentityPolicy(action, target.name, target.listener) {
 		return false
 	}

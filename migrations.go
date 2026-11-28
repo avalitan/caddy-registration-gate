@@ -220,6 +220,23 @@ CREATE TABLE audit_events (
 ) STRICT;
 CREATE INDEX audit_events_by_time ON audit_events(created_at);
 CREATE INDEX audit_events_by_request ON audit_events(request_id);
+`, `
+ALTER TABLE services ADD COLUMN management_denied INTEGER NOT NULL DEFAULT 0 CHECK (management_denied IN (0, 1));
+ALTER TABLE services ADD COLUMN routing_disabled INTEGER NOT NULL DEFAULT 0 CHECK (routing_disabled IN (0, 1));
+ALTER TABLE backends ADD COLUMN management_denied INTEGER NOT NULL DEFAULT 0 CHECK (management_denied IN (0, 1));
+
+CREATE TABLE revocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL CHECK (scope IN ('certificate', 'credential', 'principal', 'service', 'backend')),
+    trust_domain TEXT NOT NULL,
+    target TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('deny_management', 'suspend', 'disable', 'delete')),
+    request_id TEXT NOT NULL,
+    revision INTEGER REFERENCES http_operations(id),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX revocations_by_target ON revocations(scope, trust_domain, target);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

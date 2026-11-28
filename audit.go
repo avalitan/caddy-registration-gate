@@ -36,6 +36,8 @@ func auditForRequest(r *http.Request, id string) *auditRequest {
 	event := &auditRequest{ID: id}
 	path := r.URL.EscapedPath()
 	switch path {
+	case revocationPath:
+		event.Action = "admin_revocation"
 	case diagnosticsPath:
 		event.Action = "admin_diagnostics"
 	case auditPath:

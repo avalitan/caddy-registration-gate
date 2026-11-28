@@ -36,6 +36,7 @@ type desiredStore struct {
 	httpMu           sync.Mutex
 	auditDenials     *rate.Limiter
 	adminReads       *rate.Limiter
+	adminWrites      *rate.Limiter
 	lastLeaseCleanup time.Time // guarded by httpMu
 }
 
@@ -136,7 +137,7 @@ func openDesiredStore(path string, scope storeScope) (_ *desiredStore, err error
 	if err := db.QueryRowContext(ctx, "SELECT singleton FROM store_scope").Scan(&singleton); err != nil {
 		return nil, fmt.Errorf("initialize SQLite WAL reader state: %w", err)
 	}
-	return &desiredStore{path: path, scope: scope, db: db, lock: lock, auditDenials: rate.NewLimiter(2, 20), adminReads: rate.NewLimiter(2, 10)}, nil
+	return &desiredStore{path: path, scope: scope, db: db, lock: lock, auditDenials: rate.NewLimiter(2, 20), adminReads: rate.NewLimiter(2, 10), adminWrites: rate.NewLimiter(2, 10)}, nil
 }
 
 func (s *desiredStore) Destruct() error {

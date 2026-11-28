@@ -53,13 +53,15 @@ func (g *Gate) prepareExpiredHTTPLeases(ctx context.Context, store *desiredStore
 	// Select and remove within the same immediate transaction. A heartbeat
 	// that wins the writer first moves the expiry beyond this cutoff.
 	rows, err := tx.QueryContext(ctx, `
-		SELECT l.service_name, COALESCE(l.backend_name, '') FROM leases l
+		SELECT l.service_name, COALESCE(l.backend_name, '') FROM leases l JOIN services s ON s.name = l.service_name
 		LEFT JOIN http_registrations r ON r.name = l.service_name
 		LEFT JOIN shared_http_backends b ON b.service_name = l.service_name AND b.instance_name = l.backend_name
 		LEFT JOIN shared_http_services sh ON sh.name = b.service_name
-		WHERE l.expires_at <= ? AND ((l.backend_name IS NULL AND r.deleting = 0)
-			OR (l.backend_name IS NOT NULL AND sh.deleting = 0))
-		UNION SELECT sh.name, '' FROM shared_http_services sh WHERE sh.delete_when_empty = 1 AND sh.deleting = 0
+		LEFT JOIN backends raw ON raw.service_name = b.service_name AND raw.instance_name = b.instance_name
+		WHERE l.expires_at <= ? AND s.routing_disabled = 0 AND ((l.backend_name IS NULL AND r.deleting = 0)
+			OR (l.backend_name IS NOT NULL AND sh.deleting = 0 AND raw.status = 'active'))
+		UNION SELECT sh.name, '' FROM shared_http_services sh JOIN services s ON s.name = sh.name
+			WHERE s.routing_disabled = 0 AND sh.delete_when_empty = 1 AND sh.deleting = 0
 			AND NOT EXISTS (SELECT 1 FROM config_snapshot_pins)
 		ORDER BY 1, 2`, cutoff)
 	if err != nil {
@@ -129,10 +131,7 @@ func removeHTTPLeaseResources(ctx context.Context, tx *sql.Tx, revision int64, n
 	if s.deleting {
 		return errors.New("lease service is already deleting")
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO http_operation_resources VALUES (?, ?, ?)", revision, name, s.revision); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE services SET revision = ? WHERE name = ?", revision, name); err != nil {
+	if err := recordHTTPResourceRevision(ctx, tx, revision, s); err != nil {
 		return err
 	}
 	switch s.mode {
@@ -161,6 +160,16 @@ func removeHTTPLeaseResources(ctx context.Context, tx *sql.Tx, revision int64, n
 	default:
 		return errors.New("lease service has an unsupported mode")
 	}
+}
+
+func recordHTTPResourceRevision(ctx context.Context, tx *sql.Tx, revision int64, s httpService) error {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO http_operation_resources VALUES (?, ?, ?)", revision, s.name, s.revision); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE services SET revision = ? WHERE name = ?", revision, s.name); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (h *Handler) unregisterHTTPLeases(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity) *apiProblem {
