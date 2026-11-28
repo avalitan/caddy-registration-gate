@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 
+	"github.com/avalitan/caddy-config-guard/routeguard"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -25,6 +26,7 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 	}
 
 	gate := Gate{TrustDomains: make(map[string][]string)}
+	guardSet := false
 	for d.NextBlock(0) {
 		switch d.Val() {
 		case "admin_socket":
@@ -77,6 +79,15 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.ArgErr()
 			}
 			gate.LeaseCapToCertificate = true
+		case "config_guard":
+			if guardSet || d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			policy, err := parseConfigGuard(d)
+			if err != nil {
+				return nil, err
+			}
+			gate.ConfigGuard, guardSet = policy, true
 		case "managed_anchor":
 			if gate.ManagedAnchor != "" || !d.AllArgs(&gate.ManagedAnchor) {
 				return nil, d.ArgErr()
@@ -139,6 +150,37 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 		return nil, err
 	}
 	return httpcaddyfile.App{Name: moduleName, Value: raw}, nil
+}
+
+func parseConfigGuard(d *caddyfile.Dispenser) (routeguard.Policy, error) {
+	policy := routeguard.Policy{DeniedFields: make(map[string][]string)}
+	for depth := d.Nesting(); d.NextBlock(depth); {
+		option := d.Val()
+		args := d.RemainingArgs()
+		if len(args) == 0 {
+			return policy, d.ArgErr()
+		}
+		switch option {
+		case "allowed_handlers":
+			policy.AllowedHandlers = append(policy.AllowedHandlers, args...)
+		case "allowed_balancers":
+			policy.AllowedBalancers = append(policy.AllowedBalancers, args...)
+		case "denied_fields":
+			if len(args) < 2 {
+				return policy, d.ArgErr()
+			}
+			policy.DeniedFields[args[0]] = append(policy.DeniedFields[args[0]], args[1:]...)
+		case "max_upstreams":
+			limit, err := strconv.Atoi(args[0])
+			if len(args) != 1 || err != nil || limit < 1 {
+				return policy, d.ArgErr()
+			}
+			policy.MaxUpstreams = limit
+		default:
+			return policy, d.Errf("unrecognized config_guard option %q", option)
+		}
+	}
+	return policy, nil
 }
 
 func parseUpstreamPolicy(d *caddyfile.Dispenser) (*UpstreamPolicyConfig, error) {

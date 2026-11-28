@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/avalitan/caddy-config-guard/routeguard"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"golang.org/x/time/rate"
@@ -48,6 +49,7 @@ type Gate struct {
 	SharedHTTPTemplates    []string                `json:"shared_http_templates,omitempty"`
 	BackendCleanupInterval *caddy.Duration         `json:"backend_cleanup_interval,omitempty"`
 	LeaseCapToCertificate  bool                    `json:"lease_cap_to_certificate,omitempty"`
+	ConfigGuard            routeguard.Policy       `json:"config_guard,omitempty,omitzero"`
 
 	domainsByCA          map[[sha256.Size]byte]string
 	bootstrapCredentials map[credentialKey]struct{}
@@ -64,6 +66,9 @@ func (*Gate) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *Gate) Provision(ctx caddy.Context) error {
+	if err := g.ConfigGuard.Check(hasCaddyHTTPHandler); err != nil {
+		return fmt.Errorf("config_guard: %w", err)
+	}
 	if g.ReconcileInterval < 0 {
 		return fmt.Errorf("reconcile_interval must be positive when set")
 	}

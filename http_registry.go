@@ -139,6 +139,7 @@ func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHT
 func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view *managedHTTPView) ([]any, error) {
 	routes := make([]any, 0, len(input))
 	hostnames := make(map[string]bool)
+	routeHosts := make(map[string]string)
 	for _, s := range input {
 		id, host := serviceRouteNames(g.Namespace, s.Name, g.HTTPRegistration.Domain)
 		if s.Hostname != host || s.Listener != g.HTTPRegistration.Listener || !configName.MatchString(s.Name) ||
@@ -170,11 +171,12 @@ func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view 
 			return nil, err
 		}
 		if handler != nil {
-			routes = append(routes, map[string]any{
-				"@id": id, "match": []any{map[string]any{"host": []any{host}}},
-				"handle": []any{handler}, "terminal": true,
-			})
+			routeHosts[id] = host
+			routes = append(routes, managedHTTPRoute(id, host, []any{handler}))
 		}
+	}
+	if err := g.validateManagedHTTPRoutes(routes, routeHosts, view, false); err != nil {
+		return nil, fmt.Errorf("config guard: %v: %w", err, errForbidden)
 	}
 	return routes, nil
 }

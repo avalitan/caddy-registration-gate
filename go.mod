@@ -2,7 +2,10 @@ module github.com/avalitan/caddy-registration-gate
 
 go 1.26.0
 
+replace github.com/avalitan/caddy-config-guard => ../caddy-config-guard
+
 require (
+	github.com/avalitan/caddy-config-guard v0.0.0
 	github.com/caddyserver/caddy/v2 v2.11.9
 	github.com/gofrs/flock v0.13.0
 	golang.org/x/time v0.16.0

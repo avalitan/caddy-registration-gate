@@ -221,13 +221,19 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 		return problem
 	}
 	for key := range object {
-		if key != "name" && key != "service" {
+		if key != "name" && key != "service" && key != "advanced" {
 			return invalidInput("unknown validation field")
 		}
 	}
 	name, ok := object["name"].(string)
 	if !ok || !configName.MatchString(name) {
 		return invalidInput("invalid service name")
+	}
+	if advanced, exists := object["advanced"]; exists {
+		if _, alsoService := object["service"]; alsoService {
+			return invalidInput("provide service settings or advanced handlers")
+		}
+		return h.validateAdvancedHTTP(w, r, identity, name, advanced)
 	}
 	service, ok := object["service"].(map[string]any)
 	if !ok {
