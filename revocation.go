@@ -289,7 +289,7 @@ func applyRegistrationRevocation(ctx context.Context, tx *sql.Tx, request revoca
 	if err != nil {
 		return nil, apiUnavailable()
 	}
-	if s.deleting || s.kind != "http" || (s.source == "" && s.template == "") {
+	if s.deleting || (s.source == "" && s.template == "") {
 		return nil, apiNotFound()
 	}
 	revision := s.revision

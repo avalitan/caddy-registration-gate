@@ -119,6 +119,9 @@ func compileAddressRecords(records map[discoveryResource]string, input []Upstrea
 func (g *Gate) resolveRegistrationUpstream(r *http.Request, identity authenticatedIdentity, service, backend string,
 	target upstreamTarget) (resolvedUpstream, error) {
 	p := g.upstreamPolicy
+	if target.protocol == "tcp" {
+		p = p.tcpPolicy()
+	}
 	if target.unixSocket != "" {
 		if !g.authorization.permits(identity, upstreamUnix, service) || !slices.Contains(p.protocols, "http") ||
 			!p.discovery.unix[target.unixSocket] || !protectedUnixSocket(target.unixSocket) {

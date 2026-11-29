@@ -296,6 +296,9 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	if !ok {
 		return invalidInput("service must be a JSON object")
 	}
+	if service["type"] == "tcp" {
+		return h.validateL4(w, r, identity, name, service)
+	}
 	var upstream upstreamTarget
 	var settings sharedServiceSettings
 	shared := service["mode"] == "shared"

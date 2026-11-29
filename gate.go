@@ -48,6 +48,7 @@ type Gate struct {
 	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`
+	L4Registration         *L4RegistrationConfig   `json:"l4_registration,omitempty"`
 	Listeners              []ListenerConfig        `json:"listeners,omitempty"`
 	DynamicListeners       *DynamicListenerConfig  `json:"dynamic_listeners,omitempty"`
 	SnapshotRetention      int                     `json:"snapshot_retention,omitempty"`
@@ -118,6 +119,9 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 			return fmt.Errorf("http_registration requires a valid listener name and DNS domain")
 		}
 		g.HTTPRegistration.Domain = canonicalHostname(g.HTTPRegistration.Domain)
+	}
+	if err := g.checkL4Registration(); err != nil {
+		return err
 	}
 	policy, err := compileUpstreamPolicy(g.UpstreamPolicy)
 	if err != nil {
@@ -220,6 +224,14 @@ func (g *Gate) Start() error {
 	if store.path != path || store.scope != scope {
 		_, err := desiredStores.Delete(scope.anchor)
 		return errors.Join(fmt.Errorf("stop Caddy before changing the database path or namespace for managed anchor %q", scope.anchor), err)
+	}
+	if g.L4Registration == nil {
+		var existing bool
+		err := store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM services WHERE l4_protocol != '')").Scan(&existing)
+		if err != nil || existing {
+			_, closeErr := desiredStores.Delete(scope.anchor)
+			return errors.Join(fmt.Errorf("remove registered TCP services before disabling l4_registration"), err, closeErr)
+		}
 	}
 	if err := store.bootstrapIdentity(g.TrustDomains, g.bootstrapCredentials); err != nil {
 		_, closeErr := desiredStores.Delete(scope.anchor)

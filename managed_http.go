@@ -55,6 +55,7 @@ type managedHTTPView struct {
 	otherIDs   map[string]bool
 	before     []any
 	after      []any
+	l4         *managedL4View
 }
 
 func readManagedHTTP(ctx context.Context, client *http.Client, listener, anchorID string) (*managedHTTPView, error) {
@@ -248,12 +249,19 @@ func anyMatchingHost(patterns []any, hostname string) bool {
 }
 
 func (v *managedHTTPView) apply(ctx context.Context, client *http.Client, routes []any) (int, error) {
-	v.anchor["routes"] = routes
-	body, err := json.Marshal(v.anchor)
+	httpRoutes, l4Servers := splitL4State(routes)
+	v.anchor["routes"] = httpRoutes
+	path := v.path
+	var payload any = v.anchor
+	if v.l4 != nil && (len(l4Servers) != 0 || len(v.l4.active) != 0) {
+		v.l4.setServers(l4Servers)
+		path, payload = "/config/apps", v.l4.root["apps"]
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, "http://localhost"+v.path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, "http://localhost"+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}

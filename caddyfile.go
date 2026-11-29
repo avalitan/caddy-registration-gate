@@ -117,6 +117,21 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.ArgErr()
 			}
 			gate.HTTPRegistration = &config
+		case "l4_registration":
+			if gate.L4Registration != nil || d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			config := &L4RegistrationConfig{}
+			for depth := d.Nesting(); d.NextBlock(depth); {
+				if d.Val() != "templates" || len(config.Templates) != 0 {
+					return nil, d.Errf("l4_registration accepts one templates option")
+				}
+				config.Templates = d.RemainingArgs()
+				if len(config.Templates) == 0 {
+					return nil, d.ArgErr()
+				}
+			}
+			gate.L4Registration = config
 		case "listener":
 			var config ListenerConfig
 			if !d.AllArgs(&config.Name, &config.Bind) {

@@ -226,7 +226,31 @@ func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *h
 }
 
 func (g *Gate) readManagedHTTP(ctx context.Context, client *http.Client) (*managedHTTPView, error) {
-	return readManagedHTTP(ctx, client, g.HTTPRegistration.Listener, g.ManagedAnchor)
+	if g.L4Registration == nil {
+		return readManagedHTTP(ctx, client, g.HTTPRegistration.Listener, g.ManagedAnchor)
+	}
+	root, tag, err := readAdminConfig(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	view, err := inspectManagedHTTP(root, g.HTTPRegistration.Listener, g.ManagedAnchor, tag)
+	if err != nil {
+		return nil, err
+	}
+	store := g.store.Load()
+	if store == nil {
+		return nil, errReconcileObservation
+	}
+	view.l4, err = g.managedL4View(ctx, root, store.db)
+	if err != nil {
+		return nil, err
+	}
+	routes, _ := view.anchor["routes"].([]any)
+	if routes == nil {
+		routes = []any{}
+	}
+	view.activeHash, err = managedRoutesHash(includeL4State(routes, view.l4.active))
+	return view, err
 }
 
 func (g *Gate) reconcileDesiredHTTP(ctx context.Context, store *desiredStore, view *managedHTTPView, op httpOperation) ([]any, error) {

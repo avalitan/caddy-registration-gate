@@ -12,6 +12,7 @@ import (
 
 type sharedServiceSettings struct {
 	template, emptyPolicy string
+	route                 l4RouteInput
 }
 
 func sharedServiceInput(body map[string]any) (sharedServiceSettings, *apiProblem) {
@@ -40,19 +41,25 @@ func sharedServiceInput(body map[string]any) (sharedServiceSettings, *apiProblem
 	return settings, nil
 }
 
-func backendInput(body map[string]any) (upstreamTarget, int, *apiProblem) {
+func backendInput(body map[string]any, tcp bool) (upstreamTarget, int, *apiProblem) {
 	var maxRequests int
-	if v, present := body["max_requests"]; present {
+	limitField := "max_requests"
+	if tcp {
+		limitField = "max_connections"
+	}
+	if v, present := body[limitField]; present {
 		number, ok := v.(json.Number)
 		value, err := strconv.Atoi(string(number))
 		if !ok || err != nil || value < 0 || value > 10000 {
-			return upstreamTarget{}, 0, invalidInput("max_requests must be an integer between 0 and 10000")
+			return upstreamTarget{}, 0, invalidInput(limitField + " must be an integer between 0 and 10000")
 		}
 		maxRequests = value
-		delete(body, "max_requests")
+		delete(body, limitField)
 	}
-	target, problem := serviceInput(body)
-	if problem == nil && target.protocol != "" && target.protocol != "http" {
+	target, problem := parseServiceUpstream(body, tcp)
+	if problem == nil && tcp {
+		problem = tcpUpstreamInput(&target)
+	} else if problem == nil && target.protocol != "" && target.protocol != "http" {
 		problem = &apiProblem{http.StatusUnprocessableEntity, "unsupported", "shared HTTP templates require HTTP upstreams"}
 	}
 	return target, maxRequests, problem
@@ -93,11 +100,6 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		if action == "delete" {
 			return change, apiNotFound()
 		}
-		if !g.authorization.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, listener: g.HTTPRegistration.Listener, shared: true}) {
-			return change, apiDenied()
-		}
-		_, host := serviceRouteNames(g.Namespace, name, g.HTTPRegistration.Domain)
-		s = httpService{name: name, owner: identity.principalID, kind: "http", mode: "shared", hostname: host, listener: g.HTTPRegistration.Listener}
 	} else {
 		if err != nil {
 			return change, apiUnavailable()
@@ -112,8 +114,8 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		if !g.authorization.allows(identity, serviceManage, s.access()) {
 			return change, apiDenied()
 		}
-		if s.kind != "http" || s.mode != "shared" || s.template == "" {
-			return change, &apiProblem{http.StatusUnprocessableEntity, "unsupported", "an existing service cannot change mode"}
+		if s.mode != "shared" || s.template == "" {
+			return change, immutableAssignment()
 		}
 	}
 	if problem := checkSharedAnchor(ctx, tx, view); problem != nil {
@@ -123,7 +125,21 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		return change, revisionFailed()
 	}
 	if action == "put" {
-		if !g.allowsSharedTemplate(settings.template) {
+		proposed, problem := g.serviceCandidate(view, identity, name, "shared", settings.route)
+		if problem != nil {
+			return change, problem
+		}
+		if create {
+			target := proposed.access()
+			target.serviceOwner = ""
+			if !g.authorization.allows(identity, serviceCreate, target) {
+				return change, apiDenied()
+			}
+			s = proposed
+		} else if !s.sameAssignment(proposed) {
+			return change, immutableAssignment()
+		}
+		if (s.kind == "tcp" && !g.allowsL4Template(settings.template)) || (s.kind == "http" && !g.allowsSharedTemplate(settings.template)) {
 			return change, apiDenied()
 		}
 		if !create && s.template == settings.template && s.emptyPolicy == settings.emptyPolicy {
@@ -141,10 +157,10 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 	if action == "put" {
 		s.template, s.emptyPolicy = settings.template, settings.emptyPolicy
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, empty_policy, revision)
-		VALUES (?, ?, 'http', 'shared', ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
+	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, empty_policy, revision, l4_protocol, l4_domain)
+		VALUES (?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
 		empty_policy = excluded.empty_policy, revision = excluded.revision`,
-		s.name, s.owner, s.listener, s.hostname, s.emptyPolicy, s.revision); err != nil {
+		s.name, s.owner, s.kind, s.listener, s.hostname, s.emptyPolicy, s.revision, s.l4Protocol, s.l4Domain); err != nil {
 		return change, apiUnavailable()
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_services (name, template, deleting) VALUES (?, ?, ?)
@@ -158,8 +174,7 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 type backendMutation struct {
 	service, instance string
 	condition         revisionCondition
-	target            upstreamTarget
-	maxRequests       int
+	body              map[string]any
 	deleting          bool
 }
 
@@ -170,16 +185,22 @@ type backendResponse struct {
 	Status           string           `json:"status"`
 	Upstream         upstreamResponse `json:"upstream"`
 	MaxRequests      int              `json:"max_requests,omitempty"`
+	MaxConnections   int              `json:"max_connections,omitempty"`
 	ManagementDenied bool             `json:"management_denied,omitempty"`
 	RoutingDisabled  bool             `json:"routing_disabled,omitempty"`
 }
 
 func (b normalizedHTTPBackend) response(service, status string) backendResponse {
-	return backendResponse{
+	result := backendResponse{
 		Name: b.Name, Service: service, Revision: b.Revision, Status: status,
 		Upstream: respondUpstream(b.Source, b.Host, b.Port, "http"), MaxRequests: b.MaxRequests,
 		ManagementDenied: b.managementDenied, RoutingDisabled: b.routingDisabled,
 	}
+	if b.tcp {
+		result.Upstream.Protocol = "tcp"
+		result.MaxRequests, result.MaxConnections = 0, b.MaxRequests
+	}
+	return result
 }
 
 func (h *Handler) getHTTPBackend(w http.ResponseWriter, r *http.Request, identity authenticatedIdentity, name, instance string) *apiProblem {
@@ -222,6 +243,7 @@ func (h *Handler) getHTTPBackend(w http.ResponseWriter, r *http.Request, identit
 		return apiUnavailable()
 	}
 	w.Header().Set("ETag", revisionETag(b.Revision))
+	b.tcp = s.kind == "tcp"
 	writeAPIJSON(w, http.StatusOK, b.response(name, status))
 	return nil
 }
@@ -241,10 +263,7 @@ func (h *Handler) writeHTTPBackend(w http.ResponseWriter, r *http.Request, ident
 		if problem != nil {
 			return problem
 		}
-		input.target, input.maxRequests, problem = backendInput(body)
-		if problem != nil {
-			return problem
-		}
+		input.body = body
 	}
 	store := h.gate.store.Load()
 	if store == nil || h.gate.HTTPRegistration == nil || !store.httpMu.TryLock() {
@@ -314,6 +333,9 @@ func (g *Gate) prepareHTTPBackend(r *http.Request, identity authenticatedIdentit
 	if err != nil {
 		return change, b, apiUnavailable()
 	}
+	if s.kind == "tcp" && (view.l4 == nil || !s.canUseListener(view.l4.listeners)) {
+		return change, b, apiDenied()
+	}
 	b, err = readSharedBackend(tx.QueryRowContext(ctx, sharedBackendSelect+" AND b.instance_name = ?", input.service, input.instance))
 	create := errors.Is(err, sql.ErrNoRows)
 	if !create && err != nil {
@@ -345,7 +367,12 @@ func (g *Gate) prepareHTTPBackend(r *http.Request, identity authenticatedIdentit
 		return change, b, revisionFailed()
 	}
 	if !input.deleting {
-		upstream, err := g.resolveRegistrationUpstream(r, identity, s.name, input.instance, input.target)
+		inputTarget, limit, problem := backendInput(input.body, s.kind == "tcp")
+		if problem != nil {
+			return change, b, problem
+		}
+		b.tcp = s.kind == "tcp"
+		upstream, err := g.resolveRegistrationUpstream(r, identity, s.name, input.instance, inputTarget)
 		if errors.Is(err, errUpstreamResolution) {
 			return change, b, apiUnavailable()
 		}
@@ -353,18 +380,18 @@ func (g *Gate) prepareHTTPBackend(r *http.Request, identity authenticatedIdentit
 			return change, b, apiDenied()
 		}
 		var candidate httpService
-		if err := candidate.setUpstream(input.target, upstream); err != nil {
+		if err := candidate.setUpstream(inputTarget, upstream); err != nil {
 			return change, b, apiUnavailable()
 		}
 		if !create && b.Host == candidate.host && b.Source == candidate.source && b.Port == candidate.port &&
-			string(b.Dials) == candidate.dials && b.Binding == candidate.binding && b.MaxRequests == input.maxRequests {
+			string(b.Dials) == candidate.dials && b.Binding == candidate.binding && b.MaxRequests == limit {
 			if err := g.renewHTTPLease(ctx, tx, leaseResource{Service: s.name, Backend: b.Name}, identity, time.Now()); err != nil || tx.Commit() != nil {
 				return change, b, apiUnavailable()
 			}
 			return preparedHTTPChange{service: s, noop: true}, b, nil
 		}
 		b = normalizedHTTPBackend{Name: input.instance, Owner: identity.principalID, Host: candidate.host, Source: candidate.source,
-			Port: candidate.port, Binding: candidate.binding, Dials: json.RawMessage(candidate.dials), MaxRequests: input.maxRequests}
+			Port: candidate.port, Binding: candidate.binding, Dials: json.RawMessage(candidate.dials), MaxRequests: limit, tcp: s.kind == "tcp"}
 	}
 	if !create && input.condition.match == 0 {
 		return change, b, revisionFailed()

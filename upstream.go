@@ -168,6 +168,7 @@ type upstreamTarget struct {
 	port       int
 	protocol   string // defaults to http
 	unixSocket string
+	route      l4RouteInput
 }
 
 type resolvedUpstream struct {
@@ -253,6 +254,11 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 
 func (p upstreamPolicy) allowsPort(port uint16) bool {
 	return slices.ContainsFunc(p.ports, func(r portRange) bool { return r.first <= port && port <= r.last })
+}
+
+func (p upstreamPolicy) tcpPolicy() upstreamPolicy {
+	p.protocols = []string{"tcp"}
+	return p
 }
 
 func (p upstreamPolicy) allowsIP(addr netip.Addr) bool {

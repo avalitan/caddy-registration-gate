@@ -334,6 +334,24 @@ CREATE TABLE listeners (
     owner_principal_id TEXT REFERENCES principals(id)
 ) STRICT;
 CREATE INDEX listeners_by_port ON listeners(port);
+`, `
+ALTER TABLE services ADD COLUMN l4_protocol TEXT NOT NULL DEFAULT '' CHECK (l4_protocol IN ('', 'tcp', 'tls'));
+ALTER TABLE services ADD COLUMN l4_domain TEXT NOT NULL DEFAULT '';
+CREATE TABLE network_registrations_next (
+    name TEXT PRIMARY KEY REFERENCES services(name) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('explicit', 'peer', 'mapping', 'proxy', 'overlay', 'unix')),
+    host TEXT NOT NULL,
+    port INTEGER CHECK (port BETWEEN 1 AND 65535),
+    protocol TEXT NOT NULL CHECK (protocol IN ('http', 'https', 'tcp')),
+    dials TEXT NOT NULL CHECK (json_valid(dials)),
+    deleting INTEGER NOT NULL DEFAULT 0 CHECK (deleting IN (0, 1)),
+    binding TEXT NOT NULL DEFAULT '',
+    CHECK ((source = 'unix') = (port IS NULL))
+) STRICT;
+INSERT INTO network_registrations_next (name, source, host, port, protocol, dials, deleting, binding)
+SELECT name, source, host, port, protocol, dials, deleting, binding FROM http_registrations;
+DROP TABLE http_registrations;
+ALTER TABLE network_registrations_next RENAME TO http_registrations;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

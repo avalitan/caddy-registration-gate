@@ -102,6 +102,10 @@ func readJSONValue(dec *json.Decoder, depth int) (any, error) {
 }
 
 func serviceInput(object map[string]any) (upstreamTarget, *apiProblem) {
+	return parseServiceUpstream(object, false)
+}
+
+func parseServiceUpstream(object map[string]any, tcp bool) (upstreamTarget, *apiProblem) {
 	var target upstreamTarget
 	for key := range object {
 		if key != "port" && key != "upstream" {
@@ -153,7 +157,7 @@ func serviceInput(object map[string]any) (upstreamTarget, *apiProblem) {
 		if !ok {
 			return target, invalidInput("upstream protocol must be a string")
 		}
-		if protocol != "http" && protocol != "https" {
+		if (!tcp && protocol != "http" && protocol != "https") || (tcp && protocol != "tcp") {
 			return target, &apiProblem{http.StatusUnprocessableEntity, "unsupported", "upstream protocol is unsupported"}
 		}
 		target.protocol = protocol

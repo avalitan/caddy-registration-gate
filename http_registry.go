@@ -24,12 +24,13 @@ type httpService struct {
 	template, emptyPolicy                                  string
 	managementDenied, routingDisabled, contributionsPaused bool
 	binding, backend                                       string
+	l4Protocol, l4Domain                                   string
 }
 
 const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, s.mode, s.listener_name,
 	COALESCE(s.hostname, ''), s.revision, COALESCE(r.source, ''), COALESCE(r.host, ''),
 	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(r.binding, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
-	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused
+	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused, s.l4_protocol, s.l4_domain
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 	LEFT JOIN shared_http_services sh ON sh.name = s.name
 	LEFT JOIN http_operations o ON o.id = s.revision AND (o.name = s.name OR o.name = '')`
@@ -39,14 +40,14 @@ type rowScanner interface{ Scan(...any) error }
 func readHTTPService(row rowScanner) (httpService, error) {
 	var s httpService
 	err := row.Scan(&s.name, &s.owner, &s.kind, &s.mode, &s.listener, &s.hostname, &s.revision,
-		&s.source, &s.host, &s.protocol, &s.dials, &s.binding, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled, &s.contributionsPaused)
+		&s.source, &s.host, &s.protocol, &s.dials, &s.binding, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled, &s.contributionsPaused, &s.l4Protocol, &s.l4Domain)
 	return s, err
 }
 
 func (s httpService) access() resourceAccess {
 	route := httpRoute
 	if s.kind == "tcp" {
-		route = string(l4TCP)
+		route = string(l4Permission(s.l4Protocol))
 	}
 	return resourceAccess{name: s.name, serviceOwner: s.owner, shared: s.mode == "shared", route: route, listener: s.listener, managementDenied: s.managementDenied, contributionsPaused: s.contributionsPaused}
 }
@@ -64,6 +65,9 @@ type serviceResponse struct {
 	Template            string            `json:"template,omitempty"`
 	EmptyPolicy         string            `json:"empty_policy,omitempty"`
 	Upstream            *upstreamResponse `json:"upstream,omitempty"`
+	Type                string            `json:"type,omitempty"`
+	Listener            string            `json:"listener,omitempty"`
+	Transport           string            `json:"transport,omitempty"`
 }
 
 type upstreamResponse struct {
@@ -77,6 +81,9 @@ type upstreamResponse struct {
 func (s httpService) response() serviceResponse {
 	result := serviceResponse{Name: s.name, Hostname: s.hostname, Revision: s.revision, Status: s.status, Deleting: s.deleting,
 		ManagementDenied: s.managementDenied, RoutingDisabled: s.routingDisabled, ContributionsPaused: s.contributionsPaused}
+	if s.kind == "tcp" {
+		result.Type, result.Listener, result.Transport = s.kind, s.listener, s.l4Protocol
+	}
 	if s.mode == "shared" {
 		result.Mode, result.Template, result.EmptyPolicy = s.mode, s.template, s.emptyPolicy
 	} else {
@@ -113,52 +120,65 @@ func lastHTTPOperation(ctx context.Context, query registryQuery) (httpOperation,
 }
 
 func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHTTPView) ([]any, []normalizedHTTPRegistration, error) {
+	input, err := readNormalizedRegistrations(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	routes, err := g.renderHTTPRegistrations(input, view)
+	return routes, input, err
+}
+
+func readNormalizedRegistrations(ctx context.Context, tx *sql.Tx) ([]normalizedHTTPRegistration, error) {
 	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL)
 		AND COALESCE(r.deleting, sh.deleting) = 0 AND s.routing_disabled = 0 AND s.principal_suspended = 0 ORDER BY s.name`)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var services []httpService
 	for rows.Next() {
 		s, err := readHTTPService(rows)
 		if err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		services = append(services, s)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	input := make([]normalizedHTTPRegistration, 0, len(services))
 	for _, s := range services {
-		if s.kind != "http" || (s.mode != "independent" && s.mode != "shared") {
-			return nil, nil, errManagedConflict
+		if (s.kind != "http" && (s.kind != "tcp" || s.l4Protocol == "")) || (s.mode != "independent" && s.mode != "shared") {
+			return nil, errManagedConflict
 		}
 		item := normalizedHTTPRegistration{
 			Name: s.name, Owner: s.owner, Listener: s.listener, Hostname: s.hostname, Revision: s.revision,
-			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Binding: s.binding, Dials: json.RawMessage(s.dials),
+			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Binding: s.binding, Dials: json.RawMessage(s.dials), L4Protocol: s.l4Protocol, L4Domain: s.l4Domain,
 		}
 		if s.mode == "shared" {
 			item.Mode, item.Template, item.EmptyPolicy = s.mode, s.template, s.emptyPolicy
 			item.Backends, err = readSharedBackends(ctx, tx, s.name)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		input = append(input, item)
 	}
-	routes, err := g.renderHTTPRegistrations(input, view)
-	return routes, input, err
+	return input, nil
 }
 
 func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view *managedHTTPView) ([]any, error) {
 	routes := make([]any, 0, len(input))
 	hostnames := make(map[string]bool)
 	routeHosts := make(map[string]string)
+	var l4 []normalizedHTTPRegistration
 	for _, s := range input {
+		if s.L4Protocol != "" {
+			l4 = append(l4, s)
+			continue
+		}
 		id, host := serviceRouteNames(g.Namespace, s.Name, g.HTTPRegistration.Domain)
 		if s.Hostname != host || s.Listener != g.HTTPRegistration.Listener || !configName.MatchString(s.Name) ||
 			canonicalHostname(host) != host || hostnames[host] || view.conflicts(id, host) {
@@ -197,7 +217,8 @@ func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view 
 	if err := g.validateManagedHTTPRoutes(routes, routeHosts, view, false); err != nil {
 		return nil, fmt.Errorf("config guard: %v: %w", err, errForbidden)
 	}
-	return routes, nil
+	servers, err := g.renderL4Registrations(l4, view.l4)
+	return includeL4State(routes, servers), err
 }
 
 func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, error) {
@@ -254,14 +275,18 @@ func (s *httpService) setUpstream(target upstreamTarget, upstream resolvedUpstre
 
 func (s httpService) sameTarget(other httpService) bool {
 	return s.hostname == other.hostname && s.listener == other.listener && s.source == other.source &&
-		s.host == other.host && s.port == other.port && s.protocol == other.protocol && s.dials == other.dials && s.binding == other.binding
+		s.host == other.host && s.port == other.port && s.protocol == other.protocol && s.dials == other.dials && s.binding == other.binding &&
+		s.l4Protocol == other.l4Protocol && s.l4Domain == other.l4Domain
 }
 
 func (s httpService) save(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, revision)
-		VALUES (?, ?, 'http', 'independent', ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
+	if s.kind == "" {
+		s.kind = "http"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, revision, l4_protocol, l4_domain)
+		VALUES (?, ?, ?, 'independent', ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
 		listener_name = excluded.listener_name, hostname = excluded.hostname, revision = excluded.revision`,
-		s.name, s.owner, s.listener, s.hostname, s.revision); err != nil {
+		s.name, s.owner, s.kind, s.listener, s.hostname, s.revision, s.l4Protocol, s.l4Domain); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO http_registrations (name, source, host, port, protocol, dials, deleting, binding)
@@ -313,17 +338,12 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 	if problem := h.gate.checkHTTPWriter(ctx, tx, store, identity); problem != nil {
 		return prepared, problem
 	}
-	principal := identity.principalID
-
 	previous, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
 	policy := h.gate.authorization
 	create := errors.Is(err, sql.ErrNoRows)
 	if create {
 		if action == "delete" {
 			return prepared, apiNotFound()
-		}
-		if !policy.allows(identity, serviceCreate, resourceAccess{name: name, route: httpRoute, listener: h.gate.HTTPRegistration.Listener}) {
-			return prepared, apiDenied()
 		}
 	} else {
 		if err != nil {
@@ -335,22 +355,34 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 		if !policy.allows(identity, serviceManage, previous.access()) {
 			return prepared, apiDenied()
 		}
-		if previous.source == "" || previous.kind != "http" || previous.mode != "independent" {
-			return prepared, &apiProblem{http.StatusUnprocessableEntity, "unsupported", "only independent HTTP registrations are supported here"}
+		if previous.source == "" || previous.mode != "independent" {
+			return prepared, immutableAssignment()
 		}
 	}
 
 	candidate := previous
 	if action == "put" {
+		proposed, problem := h.gate.serviceCandidate(view, identity, name, "independent", input.route)
+		if problem != nil {
+			return prepared, problem
+		}
 		if create {
-			candidate = httpService{name: name, owner: principal}
+			target := proposed.access()
+			target.serviceOwner = ""
+			if !policy.allows(identity, serviceCreate, target) {
+				return prepared, apiDenied()
+			}
+			candidate = proposed
+		} else if candidate.kind != proposed.kind || candidate.kind == "tcp" && !proposed.sameAssignment(candidate) {
+			return prepared, immutableAssignment()
 		}
-		candidate.listener = h.gate.HTTPRegistration.Listener
-		id, hostname := serviceRouteNames(h.gate.Namespace, name, h.gate.HTTPRegistration.Domain)
-		if canonicalHostname(hostname) != hostname || view.conflicts(id, hostname) {
-			return prepared, managedConflict()
+		if proposed.kind == "http" {
+			candidate.listener, candidate.hostname = proposed.listener, proposed.hostname
+			id, hostname := serviceRouteNames(h.gate.Namespace, name, h.gate.HTTPRegistration.Domain)
+			if canonicalHostname(hostname) != hostname || view.conflicts(id, hostname) {
+				return prepared, managedConflict()
+			}
 		}
-		candidate.hostname = hostname
 		upstream, err := h.gate.resolveRegistrationUpstream(r, identity, name, "", input)
 		if err != nil {
 			if errors.Is(err, errUpstreamResolution) {

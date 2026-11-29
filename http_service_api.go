@@ -103,12 +103,7 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 		if problem != nil {
 			return problem
 		}
-		shared = body["mode"] == "shared"
-		if shared {
-			settings, problem = sharedServiceInput(body)
-		} else {
-			input, problem = serviceInput(body)
-		}
+		input, settings, shared, problem = registrationInput(body)
 		if problem != nil {
 			return problem
 		}
@@ -123,7 +118,7 @@ func (h *Handler) writeHTTPService(w http.ResponseWriter, r *http.Request, ident
 	}
 	defer store.httpMu.Unlock()
 	client := adminHTTPClient(h.gate.AdminSocket)
-	view, err := readManagedHTTP(r.Context(), client, config.Listener, h.gate.ManagedAnchor)
+	view, err := h.gate.readManagedHTTP(r.Context(), client)
 	if errors.Is(err, errManagedConflict) {
 		return managedConflict()
 	}

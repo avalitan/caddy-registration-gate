@@ -21,6 +21,7 @@ var sharedHTTPTemplates = map[string]sharedHTTPTemplate{
 type normalizedHTTPBackend struct {
 	managementDenied bool
 	routingDisabled  bool
+	tcp              bool
 	Name             string          `json:"name"`
 	Owner            string          `json:"owner"`
 	Revision         int64           `json:"revision"`

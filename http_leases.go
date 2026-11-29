@@ -74,14 +74,14 @@ func (g *Gate) visibleHTTPLeases(ctx context.Context, tx *sql.Tx, identity authe
 	rows, err := tx.QueryContext(ctx, `
 		SELECT l.service_name, COALESCE(l.backend_name, ''), l.renewer_principal_id, l.expires_at,
 			l.last_heartbeat_at, l.policy, s.owner_principal_id, s.mode, s.listener_name,
-			COALESCE(b.owner_principal_id, '')
+			COALESCE(b.owner_principal_id, ''), s.l4_protocol
 		FROM leases l JOIN services s ON s.name = l.service_name
 		LEFT JOIN http_registrations r ON r.name = s.name
 		LEFT JOIN shared_http_services sh ON sh.name = s.name
 		LEFT JOIN backends b ON b.service_name = l.service_name AND b.instance_name = l.backend_name
 		LEFT JOIN shared_http_backends h ON h.service_name = b.service_name AND h.instance_name = b.instance_name
 		JOIN http_operations o ON o.id = COALESCE(h.revision, s.revision)
-		WHERE l.renewer_principal_id = ? AND s.service_type = 'http' AND o.status = 'applied' AND s.management_denied = 0 AND s.routing_disabled = 0 AND s.principal_suspended = 0
+		WHERE l.renewer_principal_id = ? AND o.status = 'applied' AND s.management_denied = 0 AND s.routing_disabled = 0 AND s.principal_suspended = 0
 			AND ((l.backend_name IS NULL AND s.mode = 'independent' AND r.deleting = 0)
 			OR (l.backend_name IS NOT NULL AND s.mode = 'shared' AND sh.deleting = 0 AND b.status = 'active' AND (s.contributions_paused = 0 OR b.owner_principal_id = s.owner_principal_id) AND b.management_denied = 0 AND h.revision IS NOT NULL))
 		ORDER BY l.service_name, l.backend_name`, identity.principalID)
@@ -92,12 +92,15 @@ func (g *Gate) visibleHTTPLeases(ctx context.Context, tx *sql.Tx, identity authe
 	leases := make([]httpLease, 0)
 	for rows.Next() {
 		var l httpLease
-		var mode string
+		var mode, protocol string
 		if err := rows.Scan(&l.Service, &l.Backend, &l.renewer, &l.ExpiresAt, &l.LastHeartbeatAt, &l.Policy,
-			&l.access.serviceOwner, &mode, &l.access.listener, &l.access.backendOwner); err != nil {
+			&l.access.serviceOwner, &mode, &l.access.listener, &l.access.backendOwner, &protocol); err != nil {
 			return nil, err
 		}
 		l.access.name, l.access.route, l.access.shared = l.Service, httpRoute, mode == "shared"
+		if protocol != "" {
+			l.access.route = string(l4Permission(protocol))
+		}
 		l.Expired = l.ExpiresAt <= now
 		leases = append(leases, l)
 	}

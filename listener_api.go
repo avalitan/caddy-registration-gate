@@ -124,6 +124,8 @@ func (h *Handler) reserveListener(ctx context.Context, identity authenticatedIde
 	if store == nil {
 		return entry, 0, apiUnavailable()
 	}
+	store.httpMu.Lock()
+	defer store.httpMu.Unlock()
 	store.listenerMu.Lock()
 	defer store.listenerMu.Unlock()
 	tx, problem := h.beginListenerWrite(ctx, store, identity)
@@ -172,6 +174,8 @@ func (h *Handler) releaseListener(ctx context.Context, identity authenticatedIde
 	if store == nil {
 		return apiUnavailable()
 	}
+	store.httpMu.Lock()
+	defer store.httpMu.Unlock()
 	store.listenerMu.Lock()
 	defer store.listenerMu.Unlock()
 	tx, problem := h.beginListenerWrite(ctx, store, identity)
