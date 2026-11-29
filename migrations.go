@@ -352,6 +352,9 @@ INSERT INTO network_registrations_next (name, source, host, port, protocol, dial
 SELECT name, source, host, port, protocol, dials, deleting, binding FROM http_registrations;
 DROP TABLE http_registrations;
 ALTER TABLE network_registrations_next RENAME TO http_registrations;
+`, `
+ALTER TABLE services ADD COLUMN ssh_gateway INTEGER NOT NULL DEFAULT 0
+    CHECK (ssh_gateway IN (0, 1) AND (ssh_gateway = 0 OR l4_protocol = 'tcp'));
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

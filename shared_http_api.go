@@ -16,7 +16,14 @@ type sharedServiceSettings struct {
 }
 
 func sharedServiceInput(body map[string]any) (sharedServiceSettings, *apiProblem) {
+	return parseSharedServiceInput(body, false)
+}
+
+func parseSharedServiceInput(body map[string]any, ssh bool) (sharedServiceSettings, *apiProblem) {
 	settings := sharedServiceSettings{template: "round_robin", emptyPolicy: "unavailable"}
+	if ssh {
+		settings.template = "ip_hash"
+	}
 	for key, value := range body {
 		text, ok := value.(string)
 		switch key {
@@ -25,8 +32,8 @@ func sharedServiceInput(body map[string]any) (sharedServiceSettings, *apiProblem
 				return settings, invalidInput("mode must be shared")
 			}
 		case "template":
-			if _, known := sharedHTTPTemplates[text]; !ok || !known {
-				return settings, invalidInput("unknown shared HTTP template")
+			if _, known := sharedHTTPTemplates[text]; !ok || (!ssh && !known) || (ssh && text != "ip_hash") {
+				return settings, invalidInput("unknown shared service template")
 			}
 			settings.template = text
 		case "empty_policy":
@@ -139,7 +146,7 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		} else if !s.sameAssignment(proposed) {
 			return change, immutableAssignment()
 		}
-		if (s.kind == "tcp" && !g.allowsL4Template(settings.template)) || (s.kind == "http" && !g.allowsSharedTemplate(settings.template)) {
+		if (s.kind == "tcp" && !g.allowsL4ServiceTemplate(s.l4Protocol, settings.template)) || (s.kind == "http" && !g.allowsSharedTemplate(settings.template)) {
 			return change, apiDenied()
 		}
 		if !create && s.template == settings.template && s.emptyPolicy == settings.emptyPolicy {
@@ -157,10 +164,10 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 	if action == "put" {
 		s.template, s.emptyPolicy = settings.template, settings.emptyPolicy
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, empty_policy, revision, l4_protocol, l4_domain)
-		VALUES (?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
+	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, empty_policy, revision, l4_protocol, l4_domain, ssh_gateway)
+		VALUES (?, ?, ?, 'shared', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
 		empty_policy = excluded.empty_policy, revision = excluded.revision`,
-		s.name, s.owner, s.kind, s.listener, s.hostname, s.emptyPolicy, s.revision, s.l4Protocol, s.l4Domain); err != nil {
+		s.name, s.owner, s.kind, s.listener, s.hostname, s.emptyPolicy, s.revision, s.storageProtocol(), s.l4Domain, s.l4Protocol == "ssh"); err != nil {
 		return change, apiUnavailable()
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_services (name, template, deleting) VALUES (?, ?, ?)
@@ -370,6 +377,9 @@ func (g *Gate) prepareHTTPBackend(r *http.Request, identity authenticatedIdentit
 		inputTarget, limit, problem := backendInput(input.body, s.kind == "tcp")
 		if problem != nil {
 			return change, b, problem
+		}
+		if s.l4Protocol == "ssh" && !g.sshTargetAllowed(s.name, inputTarget) {
+			return change, b, apiDenied()
 		}
 		b.tcp = s.kind == "tcp"
 		upstream, err := g.resolveRegistrationUpstream(r, identity, s.name, input.instance, inputTarget)

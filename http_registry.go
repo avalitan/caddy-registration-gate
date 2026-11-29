@@ -30,7 +30,7 @@ type httpService struct {
 const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, s.mode, s.listener_name,
 	COALESCE(s.hostname, ''), s.revision, COALESCE(r.source, ''), COALESCE(r.host, ''),
 	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(r.binding, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
-	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused, s.l4_protocol, s.l4_domain
+	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused, CASE WHEN s.ssh_gateway THEN 'ssh' ELSE s.l4_protocol END, s.l4_domain
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 	LEFT JOIN shared_http_services sh ON sh.name = s.name
 	LEFT JOIN http_operations o ON o.id = s.revision AND (o.name = s.name OR o.name = '')`
@@ -283,10 +283,10 @@ func (s httpService) save(ctx context.Context, tx *sql.Tx) error {
 	if s.kind == "" {
 		s.kind = "http"
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, revision, l4_protocol, l4_domain)
-		VALUES (?, ?, ?, 'independent', ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
+	if _, err := tx.ExecContext(ctx, `INSERT INTO services (name, owner_principal_id, service_type, mode, listener_name, hostname, revision, l4_protocol, l4_domain, ssh_gateway)
+		VALUES (?, ?, ?, 'independent', ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET
 		listener_name = excluded.listener_name, hostname = excluded.hostname, revision = excluded.revision`,
-		s.name, s.owner, s.kind, s.listener, s.hostname, s.revision, s.l4Protocol, s.l4Domain); err != nil {
+		s.name, s.owner, s.kind, s.listener, s.hostname, s.revision, s.storageProtocol(), s.l4Domain, s.l4Protocol == "ssh"); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO http_registrations (name, source, host, port, protocol, dials, deleting, binding)
@@ -382,6 +382,9 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 			if canonicalHostname(hostname) != hostname || view.conflicts(id, hostname) {
 				return prepared, managedConflict()
 			}
+		}
+		if candidate.l4Protocol == "ssh" && !h.gate.sshTargetAllowed(name, input) {
+			return prepared, apiDenied()
 		}
 		upstream, err := h.gate.resolveRegistrationUpstream(r, identity, name, "", input)
 		if err != nil {

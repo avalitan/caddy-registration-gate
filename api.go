@@ -299,6 +299,9 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 	if service["type"] == "tcp" {
 		return h.validateL4(w, r, identity, name, service)
 	}
+	if _, reserved := h.gate.sshGateways[name]; reserved {
+		return apiDenied()
+	}
 	var upstream upstreamTarget
 	var settings sharedServiceSettings
 	shared := service["mode"] == "shared"

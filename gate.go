@@ -64,6 +64,7 @@ type Gate struct {
 	strictIdentity        identityPolicy
 	store                 atomic.Pointer[desiredStore]
 	upstreamPolicy        upstreamPolicy
+	sshGateways           map[string]sshGateway
 	listenerPolicy        *listenerPolicy
 	previousListeners     *listenerPolicy
 	authorization         authorizationPolicy
@@ -162,6 +163,10 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
+	gateways, err := compileSSHGateways(g.L4Registration, listeners, policy)
+	if err != nil {
+		return err
+	}
 	g.domainsByCA = domainsByCA
 	g.bootstrapCredentials = credentials
 	g.bootstrapCertificates = certificates
@@ -169,6 +174,7 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	g.upstreamPolicy = policy
 	g.authorization = authorization
 	g.listenerPolicy = listeners
+	g.sshGateways = gateways
 	g.validationLimit = rate.NewLimiter(10, 20)
 	g.logger = ctx.Slogger()
 	return nil
@@ -238,6 +244,11 @@ func (g *Gate) Start() error {
 		return errors.Join(fmt.Errorf("provision registration credentials: %w", err), closeErr)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := g.checkStoredSSHGateways(ctx, store.db); err != nil {
+		cancel()
+		_, closeErr := desiredStores.Delete(scope.anchor)
+		return errors.Join(err, closeErr)
+	}
 	g.previousListeners, err = store.startListeners(ctx, g.listenerPolicy)
 	cancel()
 	if err != nil {

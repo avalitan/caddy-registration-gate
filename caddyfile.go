@@ -123,12 +123,35 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 			}
 			config := &L4RegistrationConfig{}
 			for depth := d.Nesting(); d.NextBlock(depth); {
-				if d.Val() != "templates" || len(config.Templates) != 0 {
-					return nil, d.Errf("l4_registration accepts one templates option")
-				}
-				config.Templates = d.RemainingArgs()
-				if len(config.Templates) == 0 {
-					return nil, d.ArgErr()
+				switch d.Val() {
+				case "templates":
+					if len(config.Templates) != 0 {
+						return nil, d.Errf("duplicate l4_registration templates")
+					}
+					config.Templates = d.RemainingArgs()
+					if len(config.Templates) == 0 {
+						return nil, d.ArgErr()
+					}
+				case "ssh_gateway":
+					var gateway SSHGatewayConfig
+					if !d.AllArgs(&gateway.Service, &gateway.Listener) {
+						return nil, d.ArgErr()
+					}
+					for depth := d.Nesting(); d.NextBlock(depth); {
+						switch d.Val() {
+						case "upstreams":
+							gateway.Upstreams = append(gateway.Upstreams, d.RemainingArgs()...)
+						case "host_key_fingerprint":
+							if gateway.HostKeyFingerprint != "" || !d.AllArgs(&gateway.HostKeyFingerprint) {
+								return nil, d.ArgErr()
+							}
+						default:
+							return nil, d.Errf("unknown SSH gateway option %q", d.Val())
+						}
+					}
+					config.SSHGateways = append(config.SSHGateways, gateway)
+				default:
+					return nil, d.Errf("unknown l4_registration option %q", d.Val())
 				}
 			}
 			gate.L4Registration = config

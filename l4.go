@@ -16,7 +16,8 @@ import (
 // L4RegistrationConfig opts into generated Caddy Layer 4 servers and selects
 // the shared-service templates clients can request.
 type L4RegistrationConfig struct {
-	Templates []string `json:"templates,omitempty"`
+	Templates   []string           `json:"templates,omitempty"`
+	SSHGateways []SSHGatewayConfig `json:"ssh_gateways,omitempty"`
 }
 
 func (g *Gate) checkL4Registration() error {
@@ -36,6 +37,13 @@ func (g *Gate) checkL4Registration() error {
 			return fmt.Errorf("unknown L4 template %q", name)
 		}
 	}
+	if len(g.L4Registration.SSHGateways) != 0 {
+		for _, name := range []string{"layer4.matchers.ssh", "layer4.proxy.selection_policies.ip_hash"} {
+			if _, err := caddy.GetModule(name); err != nil {
+				return fmt.Errorf("SSH gateways require Caddy module %s", name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -50,10 +58,14 @@ func (g *Gate) allowsL4Template(name string) bool {
 }
 
 func l4Permission(protocol string) permission {
-	if protocol == "tls" {
+	switch protocol {
+	case "tls":
 		return l4TLS
+	case "ssh":
+		return l4SSH
+	default:
+		return l4TCP
 	}
-	return l4TCP
 }
 
 func (s httpService) canUseListener(listeners map[string]listenerResource) bool {
@@ -166,6 +178,7 @@ func (g *Gate) renderL4Registrations(registrations []normalizedHTTPRegistration,
 		bind   netip.AddrPort
 		claims map[string]bool
 		routes []any
+		ssh    any
 	}
 	groups := make(map[string]*group)
 	for _, s := range registrations {
@@ -191,10 +204,21 @@ func (g *Gate) renderL4Registrations(registrations []normalizedHTTPRegistration,
 			groups[s.Listener] = current
 		}
 		matcher := s.Hostname
-		if s.L4Protocol != "tcp" && s.L4Protocol != "tls" ||
+		if s.L4Protocol != "tcp" && s.L4Protocol != "tls" && s.L4Protocol != "ssh" ||
 			s.L4Protocol == "tcp" && matcher != "" ||
-			s.L4Protocol == "tls" && (matcher == "" || canonicalHostname(matcher) != matcher) {
+			s.L4Protocol == "tls" && (matcher == "" || canonicalHostname(matcher) != matcher) ||
+			s.L4Protocol == "ssh" && (matcher != "" || !g.sshRouteAllowed(s.Name, s.Listener, s.Mode)) {
 			return nil, errForbidden
+		}
+		if s.L4Protocol == "tcp" {
+			for _, gateway := range g.sshGateways {
+				if gateway.listener == s.Listener {
+					return nil, errManagedConflict
+				}
+			}
+		}
+		if s.L4Protocol == "ssh" {
+			matcher = "\x00ssh"
 		}
 		if current.claims[matcher] || current.claims[""] || (matcher == "" && len(current.claims) != 0) {
 			return nil, errManagedConflict
@@ -208,12 +232,20 @@ func (g *Gate) renderL4Registrations(registrations []normalizedHTTPRegistration,
 			continue
 		}
 		route := map[string]any{"handle": []any{handler}}
+		if s.L4Protocol == "ssh" {
+			route["match"] = []any{map[string]any{"ssh": map[string]any{}}}
+			current.ssh = route
+			continue
+		}
 		if matcher != "" {
 			route["match"] = []any{map[string]any{"tls": map[string]any{"sni": []string{matcher}}}}
 		}
 		current.routes = append(current.routes, route)
 	}
 	for name, current := range groups {
+		if current.ssh != nil {
+			current.routes = append([]any{current.ssh}, current.routes...)
+		}
 		if len(current.routes) == 0 {
 			continue
 		}
@@ -240,7 +272,7 @@ func (g *Gate) l4Handler(s normalizedHTTPRegistration, listeners map[string]list
 		}
 		backends = []normalizedHTTPBackend{{Owner: s.Owner, Host: s.Host, Port: s.Port, Source: s.Source, Binding: s.Binding, Dials: s.Dials}}
 	case "shared":
-		if !g.allowsL4Template(s.Template) || !validEmptyPolicy(s.EmptyPolicy) {
+		if !g.allowsL4ServiceTemplate(s.L4Protocol, s.Template) || !validEmptyPolicy(s.EmptyPolicy) {
 			return nil, errForbidden
 		}
 		template, backends = s.Template, s.Backends
@@ -257,6 +289,9 @@ func (g *Gate) l4Handler(s normalizedHTTPRegistration, listeners map[string]list
 	seen := make(map[netip.AddrPort]bool)
 	for _, backend := range backends {
 		if backend.Source == "unix" || backend.MaxRequests < 0 || backend.MaxRequests > 10000 {
+			return nil, errForbidden
+		}
+		if s.L4Protocol == "ssh" && !g.sshDestinationAllowed(s.Name, backend.Source, backend.Host, backend.Dials) {
 			return nil, errForbidden
 		}
 		upstream, err := g.upstreamPolicy.tcpPolicy().pinnedHTTPUpstream(httpService{source: backend.Source, host: backend.Host,
@@ -283,9 +318,19 @@ func (g *Gate) l4Handler(s normalizedHTTPRegistration, listeners map[string]list
 		upstreams = append(upstreams, entry)
 	}
 	selected := sharedHTTPTemplates[template].selection
+	if template == "ip_hash" {
+		selected = template
+	}
 	proxy := map[string]any{"handler": "proxy", "upstreams": upstreams, "load_balancing": map[string]any{"selection": map[string]any{"policy": selected}}}
 	if template == "round_robin_checked" {
 		proxy["health_checks"] = map[string]any{"active": map[string]any{"interval": "10s", "timeout": "2s"}}
 	}
 	return proxy, nil
+}
+
+func (g *Gate) allowsL4ServiceTemplate(protocol, template string) bool {
+	if protocol == "ssh" {
+		return template == "ip_hash"
+	}
+	return g.allowsL4Template(template)
 }

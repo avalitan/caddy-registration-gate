@@ -93,6 +93,9 @@ func (h *Handler) validateL4(w http.ResponseWriter, r *http.Request, identity au
 			}
 		}
 	} else {
+		if proposed.l4Protocol == "ssh" && !g.sshTargetAllowed(name, input) {
+			return apiDenied()
+		}
 		upstream, err := g.resolveRegistrationUpstream(r, identity, name, "", input)
 		if errors.Is(err, errUpstreamResolution) {
 			return apiUnavailable()

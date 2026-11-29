@@ -19,8 +19,8 @@ func registrationInput(body map[string]any) (upstreamTarget, sharedServiceSettin
 			route.hostname = canonicalHostname(host)
 		}
 		_, hasHost := body["hostname"]
-		if !configName.MatchString(route.listener) || (route.protocol != "tcp" && route.protocol != "tls") ||
-			(route.protocol == "tcp" && hasHost) || (route.protocol == "tls" && route.hostname == "") {
+		if !configName.MatchString(route.listener) || (route.protocol != "tcp" && route.protocol != "tls" && route.protocol != "ssh") ||
+			(route.protocol != "tls" && hasHost) || (route.protocol == "tls" && route.hostname == "") {
 			return upstreamTarget{}, sharedServiceSettings{}, false, invalidInput("TCP services require a named listener and TLS transport requires an exact hostname")
 		}
 		for _, key := range []string{"type", "listener", "transport", "hostname"} {
@@ -28,7 +28,7 @@ func registrationInput(body map[string]any) (upstreamTarget, sharedServiceSettin
 		}
 	}
 	if body["mode"] == "shared" {
-		settings, problem := sharedServiceInput(body)
+		settings, problem := parseSharedServiceInput(body, route.protocol == "ssh")
 		settings.route = route
 		return upstreamTarget{}, settings, true, problem
 	}
@@ -50,6 +50,9 @@ func tcpUpstreamInput(input *upstreamTarget) *apiProblem {
 
 func (g *Gate) serviceCandidate(view *managedHTTPView, identity authenticatedIdentity, name, mode string, input l4RouteInput) (httpService, *apiProblem) {
 	s := httpService{name: name, owner: identity.principalID, kind: "http", mode: mode}
+	if _, reserved := g.sshGateways[name]; reserved && input.protocol != "ssh" {
+		return s, apiDenied()
+	}
 	if input.listener == "" {
 		s.listener = g.HTTPRegistration.Listener
 		_, s.hostname = serviceRouteNames(g.Namespace, name, g.HTTPRegistration.Domain)
@@ -62,7 +65,17 @@ func (g *Gate) serviceCandidate(view *managedHTTPView, identity authenticatedIde
 	if !s.canUseListener(view.l4.listeners) || !g.authorization.permits(identity, listenerAssign, s.listener) {
 		return s, apiDenied()
 	}
+	if s.l4Protocol == "ssh" && !g.sshRouteAllowed(name, s.listener, mode) {
+		return s, apiDenied()
+	}
 	return s, nil
+}
+
+func (s httpService) storageProtocol() string {
+	if s.l4Protocol == "ssh" {
+		return "tcp"
+	}
+	return s.l4Protocol
 }
 
 func (s httpService) sameAssignment(other httpService) bool {

@@ -74,7 +74,7 @@ func (g *Gate) visibleHTTPLeases(ctx context.Context, tx *sql.Tx, identity authe
 	rows, err := tx.QueryContext(ctx, `
 		SELECT l.service_name, COALESCE(l.backend_name, ''), l.renewer_principal_id, l.expires_at,
 			l.last_heartbeat_at, l.policy, s.owner_principal_id, s.mode, s.listener_name,
-			COALESCE(b.owner_principal_id, ''), s.l4_protocol
+			COALESCE(b.owner_principal_id, ''), CASE WHEN s.ssh_gateway THEN 'ssh' ELSE s.l4_protocol END
 		FROM leases l JOIN services s ON s.name = l.service_name
 		LEFT JOIN http_registrations r ON r.name = s.name
 		LEFT JOIN shared_http_services sh ON sh.name = s.name
