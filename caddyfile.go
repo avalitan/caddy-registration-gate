@@ -117,6 +117,26 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.ArgErr()
 			}
 			gate.HTTPRegistration = &config
+		case "listener":
+			var config ListenerConfig
+			if !d.AllArgs(&config.Name, &config.Bind) {
+				return nil, d.ArgErr()
+			}
+			policy, err := parseListenerPolicy(d, false)
+			if err != nil {
+				return nil, err
+			}
+			config.Protocols, config.TrustDomains = policy.Protocols, policy.TrustDomains
+			gate.Listeners = append(gate.Listeners, config)
+		case "dynamic_listeners":
+			if gate.DynamicListeners != nil || d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			policy, err := parseListenerPolicy(d, true)
+			if err != nil {
+				return nil, err
+			}
+			gate.DynamicListeners = &policy
 		case "upstream_policy":
 			if gate.UpstreamPolicy != nil || d.NextArg() {
 				return nil, d.ArgErr()
@@ -209,6 +229,30 @@ func parseConfigGuard(d *caddyfile.Dispenser) (routeguard.Policy, error) {
 			policy.MaxUpstreams = limit
 		default:
 			return policy, d.Errf("unrecognized config_guard option %q", option)
+		}
+	}
+	return policy, nil
+}
+
+func parseListenerPolicy(d *caddyfile.Dispenser, dynamic bool) (DynamicListenerConfig, error) {
+	var policy DynamicListenerConfig
+	for depth := d.Nesting(); d.NextBlock(depth); {
+		option := d.Val()
+		values := d.RemainingArgs()
+		if len(values) == 0 {
+			return policy, d.ArgErr()
+		}
+		switch {
+		case option == "protocols":
+			policy.Protocols = append(policy.Protocols, values...)
+		case option == "trust_domains":
+			policy.TrustDomains = append(policy.TrustDomains, values...)
+		case dynamic && option == "cidrs":
+			policy.CIDRs = append(policy.CIDRs, values...)
+		case dynamic && option == "ports":
+			policy.Ports = append(policy.Ports, values...)
+		default:
+			return policy, d.Errf("unrecognized listener option %q", option)
 		}
 	}
 	return policy, nil

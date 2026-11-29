@@ -34,6 +34,9 @@ type desiredStore struct {
 	db               *sql.DB
 	lock             *flock.Flock
 	httpMu           sync.Mutex
+	listenerMu       sync.Mutex
+	activeListeners  *listenerPolicy // guarded by listenerMu
+	runningListeners map[*listenerPolicy]bool
 	auditDenials     *rate.Limiter
 	adminReads       *rate.Limiter
 	adminWrites      *rate.Limiter

@@ -2,6 +2,7 @@ package registrationgate
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"net/http"
 	"strings"
@@ -15,6 +16,7 @@ type auditContextKey struct{}
 type auditRequest struct {
 	store      *desiredStore
 	attempted  bool
+	recorded   bool
 	recovery   string
 	ID         string `json:"request_id"`
 	Principal  string `json:"principal_id,omitempty"`
@@ -53,6 +55,14 @@ func auditForRequest(r *http.Request, id string) *auditRequest {
 	case "/api/v1/validate":
 		event.Action = "validate"
 	default:
+		if name, ok := strings.CutPrefix(path, listenerPath); ok && configName.MatchString(name) {
+			switch r.Method {
+			case http.MethodPut:
+				event.Action, event.Resource = "listener_reserve", name
+			case http.MethodDelete:
+				event.Action, event.Resource = "listener_release", name
+			}
+		}
 		if tail, ok := strings.CutPrefix(path, "/api/v1/credentials/"); ok && r.Method == http.MethodDelete {
 			if _, valid := decodeFingerprint(tail); valid {
 				event.Action, event.Resource = "credential_retirement", tail
@@ -103,16 +113,21 @@ func (g *Gate) appendAudit(ctx context.Context, store *desiredStore, event audit
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events
-		(created_at, request_id, principal_id, credential_id, action, resource, outcome, http_status, revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, now.Unix(), event.ID, event.Principal, event.Credential,
-		event.Action, event.Resource, event.Outcome, event.HTTPStatus, event.Revision); err != nil {
+	if err := insertAudit(ctx, tx, now, event); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM audit_events WHERE created_at < ?", now.Add(-g.auditRetention()).Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func insertAudit(ctx context.Context, tx *sql.Tx, now time.Time, event auditRequest) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO audit_events
+		(created_at, request_id, principal_id, credential_id, action, resource, outcome, http_status, revision)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, now.Unix(), event.ID, event.Principal, event.Credential,
+		event.Action, event.Resource, event.Outcome, event.HTTPStatus, event.Revision)
+	return err
 }
 
 func (g *Gate) publishAudit(event auditRequest) error {
@@ -152,7 +167,10 @@ func (h *Handler) completeRequestAudit(event *auditRequest, status int) {
 	if !event.attempted && (event.store == nil || !event.store.auditDenials.Allow()) {
 		return
 	}
-	err := h.gate.publishAudit(*event)
+	var err error
+	if !event.recorded {
+		err = h.gate.publishAudit(*event)
+	}
 	if h.logger != nil {
 		h.logger.Info("registration audit", "request_id", event.ID, "principal_id", event.Principal,
 			"credential_id", event.Credential, "action", event.Action, "resource", event.Resource,

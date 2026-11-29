@@ -73,18 +73,11 @@ func compileUpstreamPolicy(config *UpstreamPolicyConfig) (upstreamPolicy, error)
 	default:
 		policy.dnsNetwork = "ip6"
 	}
-	for _, item := range config.Ports {
-		first, last, ranged := strings.Cut(item, "-")
-		if !ranged {
-			last = first
-		}
-		lo, loErr := strconv.ParseUint(first, 10, 16)
-		hi, hiErr := strconv.ParseUint(last, 10, 16)
-		if loErr != nil || hiErr != nil || lo == 0 || hi < lo {
-			return upstreamPolicy{}, fmt.Errorf("invalid port or port range %q", item)
-		}
-		policy.ports = append(policy.ports, portRange{uint16(lo), uint16(hi)})
+	ports, err := parsePortRanges(config.Ports)
+	if err != nil {
+		return upstreamPolicy{}, err
 	}
+	policy.ports = ports
 	for _, value := range config.Hostnames {
 		base := canonicalHostname(strings.TrimPrefix(value, "*."))
 		if base == "" {
@@ -107,6 +100,23 @@ func compileUpstreamPolicy(config *UpstreamPolicyConfig) (upstreamPolicy, error)
 	discovery, err := compileUpstreamDiscovery(config, policy)
 	policy.discovery = discovery
 	return policy, err
+}
+
+func parsePortRanges(values []string) ([]portRange, error) {
+	var ranges []portRange
+	for _, value := range values {
+		first, last, ranged := strings.Cut(value, "-")
+		if !ranged {
+			last = first
+		}
+		lo, loErr := strconv.ParseUint(first, 10, 16)
+		hi, hiErr := strconv.ParseUint(last, 10, 16)
+		if loErr != nil || hiErr != nil || lo == 0 || hi < lo {
+			return nil, fmt.Errorf("invalid port or port range %q", value)
+		}
+		ranges = append(ranges, portRange{uint16(lo), uint16(hi)})
+	}
+	return ranges, nil
 }
 
 func canonicalHostname(value string) string {

@@ -48,6 +48,8 @@ type Gate struct {
 	UpstreamPolicy         *UpstreamPolicyConfig   `json:"upstream_policy,omitempty"`
 	Authorization          []AuthorizationRule     `json:"authorization,omitempty"`
 	HTTPRegistration       *HTTPRegistrationConfig `json:"http_registration,omitempty"`
+	Listeners              []ListenerConfig        `json:"listeners,omitempty"`
+	DynamicListeners       *DynamicListenerConfig  `json:"dynamic_listeners,omitempty"`
 	SnapshotRetention      int                     `json:"snapshot_retention,omitempty"`
 	ReconcileInterval      caddy.Duration          `json:"reconcile_interval,omitempty"`
 	SharedHTTPTemplates    []string                `json:"shared_http_templates,omitempty"`
@@ -61,6 +63,8 @@ type Gate struct {
 	strictIdentity        identityPolicy
 	store                 atomic.Pointer[desiredStore]
 	upstreamPolicy        upstreamPolicy
+	listenerPolicy        *listenerPolicy
+	previousListeners     *listenerPolicy
 	authorization         authorizationPolicy
 	validationLimit       *rate.Limiter
 	logger                *slog.Logger
@@ -150,12 +154,17 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return fmt.Errorf("authorization: %w", err)
 	}
+	listeners, err := compileListeners(g.Listeners, g.DynamicListeners, g.TrustDomains)
+	if err != nil {
+		return err
+	}
 	g.domainsByCA = domainsByCA
 	g.bootstrapCredentials = credentials
 	g.bootstrapCertificates = certificates
 	g.strictIdentity = strict
 	g.upstreamPolicy = policy
 	g.authorization = authorization
+	g.listenerPolicy = listeners
 	g.validationLimit = rate.NewLimiter(10, 20)
 	g.logger = ctx.Slogger()
 	return nil
@@ -216,6 +225,13 @@ func (g *Gate) Start() error {
 		_, closeErr := desiredStores.Delete(scope.anchor)
 		return errors.Join(fmt.Errorf("provision registration credentials: %w", err), closeErr)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	g.previousListeners, err = store.startListeners(ctx, g.listenerPolicy)
+	cancel()
+	if err != nil {
+		_, closeErr := desiredStores.Delete(scope.anchor)
+		return errors.Join(fmt.Errorf("provision listener resources: %w", err), closeErr)
+	}
 	g.store.Store(store)
 	if g.HTTPRegistration != nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -230,14 +246,17 @@ func (g *Gate) Stop() error {
 	if store == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := store.stopListeners(ctx, g.listenerPolicy, g.previousListeners)
+	cancel()
 	if g.stopReconciler != nil {
 		// A reconciler PATCH can itself reload Caddy. The worker releases the
 		// store when its current pass finishes, after Stop has returned.
 		g.stopReconciler()
-		return nil
+		return err
 	}
-	_, err := desiredStores.Delete(store.scope.anchor)
-	return err
+	_, closeErr := desiredStores.Delete(store.scope.anchor)
+	return errors.Join(err, closeErr)
 }
 
 // Handler is a terminal handler for the registration API route.

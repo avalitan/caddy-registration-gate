@@ -58,34 +58,42 @@ type managedHTTPView struct {
 }
 
 func readManagedHTTP(ctx context.Context, client *http.Client, listener, anchorID string) (*managedHTTPView, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/config/", nil)
+	root, tag, err := readAdminConfig(ctx, client)
 	if err != nil {
 		return nil, err
 	}
+	return inspectManagedHTTP(root, listener, anchorID, tag)
+}
+
+func readAdminConfig(ctx context.Context, client *http.Client) (map[string]any, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/config/", nil)
+	if err != nil {
+		return nil, "", err
+	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer res.Body.Close()
 	tag := res.Header.Get("ETag")
 	if res.StatusCode != http.StatusOK || !strings.HasPrefix(tag, `"/config/ `) {
-		return nil, fmt.Errorf("Caddy admin did not return a tagged configuration")
+		return nil, "", fmt.Errorf("Caddy admin did not return a tagged configuration")
 	}
 	const maxConfigBytes = 100 * 1024 * 1024
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxConfigBytes+1))
 	if err != nil || len(data) > maxConfigBytes {
-		return nil, fmt.Errorf("read Caddy configuration: response unreadable or oversized")
+		return nil, "", fmt.Errorf("read Caddy configuration: response unreadable or oversized")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var root map[string]any
 	if err := dec.Decode(&root); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("invalid Caddy configuration response")
+		return nil, "", fmt.Errorf("invalid Caddy configuration response")
 	}
-	return inspectManagedHTTP(root, listener, anchorID, tag)
+	return root, tag, nil
 }
 
 func inspectManagedHTTP(root map[string]any, listener, anchorID, tag string) (*managedHTTPView, error) {

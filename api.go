@@ -96,6 +96,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	if path == diagnosticsPath || path == auditPath {
 		return h.serveAdministration(w, r, identity, path)
 	}
+	if name, listener := strings.CutPrefix(path, listenerPath); listener {
+		return h.serveListener(w, r, identity, name)
+	}
 	name, named := strings.CutPrefix(path, "/api/v1/services/")
 	if service, takeover := strings.CutSuffix(name, "/takeover"); named && takeover && configName.MatchString(service) {
 		return h.serveTakeover(w, r, identity, service)

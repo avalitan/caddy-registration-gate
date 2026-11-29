@@ -323,6 +323,17 @@ SELECT name, source, host, port, protocol, dials, deleting FROM http_registratio
 DROP TABLE http_registrations;
 ALTER TABLE http_registrations_next RENAME TO http_registrations;
 ALTER TABLE shared_http_backends ADD COLUMN binding TEXT NOT NULL DEFAULT '';
+`, `
+CREATE TABLE listeners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    bind TEXT NOT NULL UNIQUE,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    protocols TEXT NOT NULL,
+    trust_domains TEXT NOT NULL,
+    owner_principal_id TEXT REFERENCES principals(id)
+) STRICT;
+CREATE INDEX listeners_by_port ON listeners(port);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {
