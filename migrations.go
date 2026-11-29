@@ -306,6 +306,23 @@ CREATE TABLE delegations (
     CHECK (issuer != grantee)
 ) STRICT;
 CREATE INDEX delegations_by_grantee ON delegations(service_name, grantee, revoked_at, expires_at);
+`, `
+CREATE TABLE http_registrations_next (
+    name TEXT PRIMARY KEY REFERENCES services(name) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('explicit', 'peer', 'mapping', 'proxy', 'overlay', 'unix')),
+    host TEXT NOT NULL,
+    port INTEGER CHECK (port BETWEEN 1 AND 65535),
+    protocol TEXT NOT NULL CHECK (protocol IN ('http', 'https')),
+    dials TEXT NOT NULL CHECK (json_valid(dials)),
+    deleting INTEGER NOT NULL DEFAULT 0 CHECK (deleting IN (0, 1)),
+    binding TEXT NOT NULL DEFAULT '',
+    CHECK ((source = 'unix') = (port IS NULL))
+) STRICT;
+INSERT INTO http_registrations_next (name, source, host, port, protocol, dials, deleting)
+SELECT name, source, host, port, protocol, dials, deleting FROM http_registrations;
+DROP TABLE http_registrations;
+ALTER TABLE http_registrations_next RENAME TO http_registrations;
+ALTER TABLE shared_http_backends ADD COLUMN binding TEXT NOT NULL DEFAULT '';
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

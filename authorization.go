@@ -27,6 +27,7 @@ const (
 	l4TLS             permission = "l4-tls"
 	l4SSH             permission = "ssh"
 	configAdvanced    permission = "config:advanced"
+	upstreamUnix      permission = "upstream:unix"
 	credentialEnroll  permission = "credential:enroll"
 	credentialRetire  permission = "credential:retire"
 	adminTakeover     permission = "admin:takeover"
@@ -48,6 +49,7 @@ var permissionRules = map[permission]permissionRequirements{
 	l4TLS:            {san: "cap:l4-tls", namedResource: true},
 	l4SSH:            {san: "cap:ssh", namedResource: true},
 	configAdvanced:   {san: "profile:advanced"},
+	upstreamUnix:     {san: "cap:upstream-unix", namedResource: true},
 	adminTakeover:    {san: "cap:admin-takeover", namedResource: true},
 	adminRevoke:      {san: "cap:admin-revoke", namedResource: true},
 	adminDiagnostics: {san: "cap:admin-diagnostics", namedResource: true},

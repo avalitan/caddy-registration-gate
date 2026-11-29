@@ -22,11 +22,16 @@ var errUpstreamResolution = errors.New("upstream hostname resolution unavailable
 
 // UpstreamPolicyConfig defines the administrator's baseline HTTP destinations.
 type UpstreamPolicyConfig struct {
-	CIDRs           []string `json:"cidrs"`
-	Ports           []string `json:"ports"`
-	Hostnames       []string `json:"hostnames,omitempty"`
-	Protocols       []string `json:"protocols,omitempty"`
-	AllowDirectPeer bool     `json:"allow_direct_peer,omitempty"`
+	CIDRs           []string                `json:"cidrs"`
+	Ports           []string                `json:"ports"`
+	Hostnames       []string                `json:"hostnames,omitempty"`
+	Protocols       []string                `json:"protocols,omitempty"`
+	AllowDirectPeer bool                    `json:"allow_direct_peer,omitempty"`
+	SourceOrder     []string                `json:"source_order,omitempty"`
+	Mappings        []UpstreamAddressRecord `json:"mappings,omitempty"`
+	OverlayRecords  []UpstreamAddressRecord `json:"overlay_records,omitempty"`
+	ProxyAttestors  []ProxyAttestorConfig   `json:"proxy_attestors,omitempty"`
+	UnixSockets     []string                `json:"unix_sockets,omitempty"`
 }
 
 type portRange struct{ first, last uint16 }
@@ -38,13 +43,15 @@ type upstreamPolicy struct {
 	protocols       []string
 	dnsNetwork      string
 	allowDirectPeer bool
+	discovery       upstreamDiscovery
 }
 
 func compileUpstreamPolicy(config *UpstreamPolicyConfig) (upstreamPolicy, error) {
 	if config == nil {
 		return upstreamPolicy{}, nil
 	}
-	if len(config.CIDRs) == 0 || len(config.Ports) == 0 {
+	unixOnly := len(config.UnixSockets) > 0 && len(config.CIDRs) == 0 && len(config.Ports) == 0
+	if !unixOnly && (len(config.CIDRs) == 0 || len(config.Ports) == 0) {
 		return upstreamPolicy{}, fmt.Errorf("both cidrs and ports are required")
 	}
 	policy := upstreamPolicy{allowDirectPeer: config.AllowDirectPeer}
@@ -97,7 +104,9 @@ func compileUpstreamPolicy(config *UpstreamPolicyConfig) (upstreamPolicy, error)
 			return upstreamPolicy{}, fmt.Errorf("unsupported upstream protocol %q", protocol)
 		}
 	}
-	return policy, nil
+	discovery, err := compileUpstreamDiscovery(config, policy)
+	policy.discovery = discovery
+	return policy, err
 }
 
 func canonicalHostname(value string) string {
@@ -145,15 +154,17 @@ func captureDirectPeer(ctx context.Context, conn net.Conn) context.Context {
 }
 
 type upstreamTarget struct {
-	host     string // empty requests the authenticated direct TCP peer
-	port     int
-	protocol string // defaults to http
+	host       string // empty requests the authenticated direct TCP peer
+	port       int
+	protocol   string // defaults to http
+	unixSocket string
 }
 
 type resolvedUpstream struct {
-	host     string
-	protocol string
-	dials    []netip.AddrPort
+	host                        string
+	protocol                    string
+	dials                       []netip.AddrPort
+	source, binding, unixSocket string
 }
 
 type upstreamResolver interface {
@@ -165,10 +176,11 @@ var systemUpstreamResolver = &net.Resolver{PreferGo: true, StrictErrors: true}
 // resolveHTTPUpstream is the entry point for building an authorized HTTP route.
 // Call it again when generating a new revision from a hostname.
 func (g *Gate) resolveHTTPUpstream(r *http.Request, target upstreamTarget) (resolvedUpstream, error) {
-	if _, err := g.authenticate(r); err != nil {
+	identity, err := g.authenticate(r)
+	if err != nil {
 		return resolvedUpstream{}, err
 	}
-	return g.upstreamPolicy.resolve(r.Context(), target, systemUpstreamResolver)
+	return g.resolveRegistrationUpstream(r, identity, "", "", target)
 }
 
 func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, resolver upstreamResolver) (resolvedUpstream, error) {
@@ -188,8 +200,10 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 	}
 
 	host := target.host
+	source := "explicit"
 	var addresses []netip.Addr
 	if host == "" {
+		source = "peer"
 		peer, ok := ctx.Value(directPeerKey{}).(netip.Addr)
 		if !p.allowDirectPeer || !ok || !peer.IsValid() {
 			return resolvedUpstream{}, fmt.Errorf("no permitted direct TCP peer address")
@@ -224,7 +238,7 @@ func (p upstreamPolicy) resolve(ctx context.Context, target upstreamTarget, reso
 		return resolvedUpstream{}, errUpstreamResolution
 	}
 	slices.SortFunc(dials, netip.AddrPort.Compare)
-	return resolvedUpstream{host: host, protocol: protocol, dials: slices.Compact(dials)}, nil
+	return resolvedUpstream{host: host, protocol: protocol, dials: slices.Compact(dials), source: source}, nil
 }
 
 func (p upstreamPolicy) allowsPort(port uint16) bool {
@@ -236,7 +250,7 @@ func (p upstreamPolicy) allowsIP(addr netip.Addr) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	return !addr.IsUnspecified() && !addr.IsMulticast() && !(addr.Is6() && addr.IsLinkLocalUnicast()) &&
+	return !addr.IsUnspecified() && !addr.IsMulticast() && !addr.IsLinkLocalUnicast() &&
 		addr != netip.AddrFrom4([4]byte{255, 255, 255, 255}) &&
 		slices.ContainsFunc(p.cidrs, func(cidr netip.Prefix) bool { return cidr.Contains(addr) })
 }
@@ -252,8 +266,19 @@ func (u resolvedUpstream) proxyHandler() *reverseproxy.Handler {
 		TransportRaw: caddyconfig.JSONModuleObject(transport, "protocol", "http", nil),
 		Upstreams:    make(reverseproxy.UpstreamPool, 0, len(u.dials)),
 	}
-	for _, address := range u.dials {
-		handler.Upstreams = append(handler.Upstreams, &reverseproxy.Upstream{Dial: address.String()})
+	for _, dial := range u.dialStrings() {
+		handler.Upstreams = append(handler.Upstreams, &reverseproxy.Upstream{Dial: dial})
 	}
 	return handler
+}
+
+func (u resolvedUpstream) dialStrings() []string {
+	if u.unixSocket != "" {
+		return []string{"unix/" + u.unixSocket}
+	}
+	dials := make([]string, 0, len(u.dials))
+	for _, address := range u.dials {
+		dials = append(dials, address.String())
+	}
+	return dials
 }

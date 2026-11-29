@@ -119,6 +119,9 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return fmt.Errorf("upstream_policy: %w", err)
 	}
+	if policy.discovery.unix[g.AdminSocket] {
+		return fmt.Errorf("upstream_policy cannot include the Caddy Admin socket")
+	}
 
 	domainsByCA := make(map[[sha256.Size]byte]string)
 	for domain, files := range g.TrustDomains {
@@ -254,7 +257,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 	h.gate = app.(*Gate)
 	h.logger = ctx.Slogger()
-	if h.gate.upstreamPolicy.allowDirectPeer {
+	if h.gate.upstreamPolicy.allowDirectPeer || len(h.gate.upstreamPolicy.discovery.proxies) != 0 {
 		server, ok := ctx.Value(caddyhttp.ServerCtxKey).(*caddyhttp.Server)
 		if !ok || server == nil {
 			return fmt.Errorf("direct peer discovery requires a Caddy HTTP server context")

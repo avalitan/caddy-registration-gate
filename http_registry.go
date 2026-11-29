@@ -23,11 +23,12 @@ type httpService struct {
 	deleting, deleteWhenEmpty                              bool
 	template, emptyPolicy                                  string
 	managementDenied, routingDisabled, contributionsPaused bool
+	binding, backend                                       string
 }
 
 const httpServiceSelect = `SELECT s.name, s.owner_principal_id, s.service_type, s.mode, s.listener_name,
 	COALESCE(s.hostname, ''), s.revision, COALESCE(r.source, ''), COALESCE(r.host, ''),
-	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
+	COALESCE(r.protocol, ''), COALESCE(r.dials, ''), COALESCE(r.binding, ''), COALESCE(o.status, ''), COALESCE(r.port, 0),
 	COALESCE(r.deleting, sh.deleting, 0), COALESCE(sh.template, ''), s.empty_policy, COALESCE(sh.delete_when_empty, 0), (s.management_denied OR s.principal_suspended), (s.routing_disabled OR s.principal_suspended), s.contributions_paused
 	FROM services s LEFT JOIN http_registrations r ON r.name = s.name
 	LEFT JOIN shared_http_services sh ON sh.name = s.name
@@ -38,7 +39,7 @@ type rowScanner interface{ Scan(...any) error }
 func readHTTPService(row rowScanner) (httpService, error) {
 	var s httpService
 	err := row.Scan(&s.name, &s.owner, &s.kind, &s.mode, &s.listener, &s.hostname, &s.revision,
-		&s.source, &s.host, &s.protocol, &s.dials, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled, &s.contributionsPaused)
+		&s.source, &s.host, &s.protocol, &s.dials, &s.binding, &s.status, &s.port, &s.deleting, &s.template, &s.emptyPolicy, &s.deleteWhenEmpty, &s.managementDenied, &s.routingDisabled, &s.contributionsPaused)
 	return s, err
 }
 
@@ -66,10 +67,11 @@ type serviceResponse struct {
 }
 
 type upstreamResponse struct {
-	Source   string `json:"source"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Protocol string `json:"protocol"`
+	Source     string `json:"source"`
+	Host       string `json:"host,omitempty"`
+	Port       int    `json:"port,omitempty"`
+	Protocol   string `json:"protocol"`
+	UnixSocket string `json:"unix_socket,omitempty"`
 }
 
 func (s httpService) response() serviceResponse {
@@ -78,9 +80,20 @@ func (s httpService) response() serviceResponse {
 	if s.mode == "shared" {
 		result.Mode, result.Template, result.EmptyPolicy = s.mode, s.template, s.emptyPolicy
 	} else {
-		result.Upstream = &upstreamResponse{s.source, s.host, s.port, s.protocol}
+		upstream := respondUpstream(s.source, s.host, s.port, s.protocol)
+		result.Upstream = &upstream
 	}
 	return result
+}
+
+func respondUpstream(source, host string, port int, protocol string) upstreamResponse {
+	response := upstreamResponse{Source: source, Protocol: protocol}
+	if source == "unix" {
+		response.UnixSocket = host
+	} else {
+		response.Host, response.Port = host, port
+	}
+	return response
 }
 
 type httpOperation struct {
@@ -126,7 +139,7 @@ func (g *Gate) renderHTTPRoutes(ctx context.Context, tx *sql.Tx, view *managedHT
 		}
 		item := normalizedHTTPRegistration{
 			Name: s.name, Owner: s.owner, Listener: s.listener, Hostname: s.hostname, Revision: s.revision,
-			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Dials: json.RawMessage(s.dials),
+			Source: s.source, Host: s.host, Port: s.port, Protocol: s.protocol, Binding: s.binding, Dials: json.RawMessage(s.dials),
 		}
 		if s.mode == "shared" {
 			item.Mode, item.Template, item.EmptyPolicy = s.mode, s.template, s.emptyPolicy
@@ -159,6 +172,7 @@ func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view 
 		case "":
 			upstream, upstreamErr := g.upstreamPolicy.pinnedHTTPUpstream(httpService{
 				source: s.Source, host: s.Host, port: s.Port, protocol: s.Protocol, dials: string(s.Dials),
+				name: s.Name, owner: s.Owner, binding: s.Binding,
 			})
 			if upstreamErr != nil {
 				return nil, upstreamErr
@@ -188,6 +202,17 @@ func (g *Gate) renderHTTPRegistrations(input []normalizedHTTPRegistration, view 
 
 func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, error) {
 	upstream := resolvedUpstream{host: s.host, protocol: s.protocol}
+	if s.source == "unix" {
+		if s.port != 0 || s.protocol != "http" || s.binding != "" || s.dials != "[]" ||
+			!slices.Contains(p.protocols, "http") || !p.discovery.unix[s.host] || !protectedUnixSocket(s.host) {
+			return upstream, errForbidden
+		}
+		upstream.unixSocket = s.host
+		return upstream, nil
+	}
+	if !p.discovery.allowsPinned(s.source, s.binding, s.host, s.owner, s.name, s.backend) {
+		return upstream, errForbidden
+	}
 	if s.port < 1 || s.port > 65535 || !p.allowsPort(uint16(s.port)) ||
 		!slices.Contains(p.protocols, s.protocol) || (s.source == "peer" && !p.allowDirectPeer) {
 		return upstream, errForbidden
@@ -197,7 +222,8 @@ func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, err
 		if host.Zone() != "" || !p.allowsIP(host) {
 			return upstream, errForbidden
 		}
-	} else if s.source != "explicit" || canonicalHostname(s.host) != s.host || !p.allowsHostname(s.host) {
+	} else if (s.source != "explicit" && s.source != "mapping" && s.source != "overlay") ||
+		canonicalHostname(s.host) != s.host || !p.allowsHostname(s.host) {
 		return upstream, errForbidden
 	}
 	if err := json.Unmarshal([]byte(s.dials), &upstream.dials); err != nil || len(upstream.dials) == 0 {
@@ -215,11 +241,12 @@ func (p upstreamPolicy) pinnedHTTPUpstream(s httpService) (resolvedUpstream, err
 }
 
 func (s *httpService) setUpstream(target upstreamTarget, upstream resolvedUpstream) error {
-	s.source = "explicit"
-	if target.host == "" {
-		s.source = "peer"
-	}
+	s.source, s.binding = upstream.source, upstream.binding
 	s.host, s.port, s.protocol = upstream.host, target.port, upstream.protocol
+	if upstream.unixSocket != "" {
+		s.dials = "[]"
+		return nil
+	}
 	encoded, err := json.Marshal(upstream.dials)
 	s.dials = string(encoded)
 	return err
@@ -227,7 +254,7 @@ func (s *httpService) setUpstream(target upstreamTarget, upstream resolvedUpstre
 
 func (s httpService) sameTarget(other httpService) bool {
 	return s.hostname == other.hostname && s.listener == other.listener && s.source == other.source &&
-		s.host == other.host && s.port == other.port && s.protocol == other.protocol && s.dials == other.dials
+		s.host == other.host && s.port == other.port && s.protocol == other.protocol && s.dials == other.dials && s.binding == other.binding
 }
 
 func (s httpService) save(ctx context.Context, tx *sql.Tx) error {
@@ -237,10 +264,10 @@ func (s httpService) save(ctx context.Context, tx *sql.Tx) error {
 		s.name, s.owner, s.listener, s.hostname, s.revision); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO http_registrations (name, source, host, port, protocol, dials, deleting)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET source = excluded.source, host = excluded.host,
-		port = excluded.port, protocol = excluded.protocol, dials = excluded.dials, deleting = excluded.deleting`,
-		s.name, s.source, s.host, s.port, s.protocol, s.dials, s.deleting)
+	_, err := tx.ExecContext(ctx, `INSERT INTO http_registrations (name, source, host, port, protocol, dials, deleting, binding)
+		VALUES (?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET source = excluded.source, host = excluded.host,
+		port = excluded.port, protocol = excluded.protocol, dials = excluded.dials, deleting = excluded.deleting, binding = excluded.binding`,
+		s.name, s.source, s.host, s.port, s.protocol, s.dials, s.deleting, s.binding)
 	return err
 }
 
@@ -324,7 +351,7 @@ func (h *Handler) prepareHTTPChange(r *http.Request, identity authenticatedIdent
 			return prepared, managedConflict()
 		}
 		candidate.hostname = hostname
-		upstream, err := h.gate.upstreamPolicy.resolve(ctx, input, systemUpstreamResolver)
+		upstream, err := h.gate.resolveRegistrationUpstream(r, identity, name, "", input)
 		if err != nil {
 			if errors.Is(err, errUpstreamResolution) {
 				return prepared, apiUnavailable()

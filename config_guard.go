@@ -31,6 +31,7 @@ func (g *Gate) validateManagedHTTPRoutes(routes []any, routeHosts map[string]str
 		AllowDial: func(address netip.AddrPort) bool {
 			return policy.allowsIP(address.Addr()) && policy.allowsPort(address.Port())
 		},
+		AllowUnix:     func(path string) bool { return policy.discovery.unix[path] && protectedUnixSocket(path) },
 		AllowProtocol: func(protocol string) bool { return slices.Contains(policy.protocols, protocol) },
 		AllowTLSName: func(name string) bool {
 			if ip, err := netip.ParseAddr(name); err == nil {

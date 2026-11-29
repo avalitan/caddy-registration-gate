@@ -230,6 +230,28 @@ func parseUpstreamPolicy(d *caddyfile.Dispenser) (*UpstreamPolicyConfig, error) 
 			return nil, d.ArgErr()
 		}
 		switch option {
+		case "source_order":
+			policy.SourceOrder = append(policy.SourceOrder, args...)
+		case "unix_sockets":
+			policy.UnixSockets = append(policy.UnixSockets, args...)
+		case "mapping", "overlay_record":
+			if len(args) != 4 && len(args) != 5 {
+				return nil, d.ArgErr()
+			}
+			record := UpstreamAddressRecord{TrustDomain: args[0], Principal: args[1], Service: args[2], Host: args[3]}
+			if len(args) == 5 {
+				record.Backend = args[4]
+			}
+			if option == "mapping" {
+				policy.Mappings = append(policy.Mappings, record)
+			} else {
+				policy.OverlayRecords = append(policy.OverlayRecords, record)
+			}
+		case "proxy_attestor":
+			if len(args) < 3 {
+				return nil, d.ArgErr()
+			}
+			policy.ProxyAttestors = append(policy.ProxyAttestors, ProxyAttestorConfig{Name: args[0], PublicKey: args[1], PeerCIDRs: args[2:]})
 		case "cidrs":
 			policy.CIDRs = append(policy.CIDRs, args...)
 		case "ports":

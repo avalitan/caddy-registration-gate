@@ -83,6 +83,9 @@ func (g *Gate) transferService(ctx context.Context, tx *sql.Tx, view *managedHTT
 	if !validContributionReview(s, contributions) {
 		return result, change, invalidInput("shared transfers require explicit contribution review")
 	}
+	if s.source == "unix" && !g.authorization.permits(successor, upstreamUnix, s.name) {
+		return result, change, apiDenied()
+	}
 	if problem := checkSharedAnchor(ctx, tx, view); problem != nil {
 		return result, change, problem
 	}

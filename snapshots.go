@@ -30,6 +30,7 @@ type normalizedHTTPRegistration struct {
 	Template    string                  `json:"template,omitempty"`
 	EmptyPolicy string                  `json:"empty_policy,omitempty"`
 	Backends    []normalizedHTTPBackend `json:"backends,omitempty"`
+	Binding     string                  `json:"binding,omitempty"`
 }
 
 func (g *Gate) snapshotRetention() int {

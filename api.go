@@ -357,7 +357,7 @@ func (h *Handler) validate(w http.ResponseWriter, r *http.Request, identity auth
 		if h.gate.HTTPRegistration == nil || !h.gate.allowsSharedTemplate(settings.template) {
 			return apiDenied()
 		}
-	} else if _, err := h.gate.upstreamPolicy.resolve(r.Context(), upstream, systemUpstreamResolver); err != nil {
+	} else if _, err := h.gate.resolveRegistrationUpstream(r, identity, name, "", upstream); err != nil {
 		if errors.Is(err, errUpstreamResolution) {
 			return apiUnavailable()
 		}

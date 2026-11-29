@@ -108,6 +108,17 @@ func serviceInput(object map[string]any) (upstreamTarget, *apiProblem) {
 			return target, invalidInput("unknown service field")
 		}
 	}
+	raw, present := object["upstream"]
+	if upstream, ok := raw.(map[string]any); ok {
+		if value, unix := upstream["unix_socket"]; unix {
+			path, valid := value.(string)
+			_, portPresent := object["port"]
+			if !valid || !canonicalUnixSocket(path) || len(upstream) != 1 || portPresent {
+				return target, invalidInput("Unix upstream requires an absolute socket path and no network options")
+			}
+			return upstreamTarget{unixSocket: path}, nil
+		}
+	}
 	port, ok := object["port"].(json.Number)
 	if !ok {
 		return target, invalidInput("service port must be an integer between 1 and 65535")
@@ -117,7 +128,6 @@ func serviceInput(object map[string]any) (upstreamTarget, *apiProblem) {
 		return target, invalidInput("service port must be an integer between 1 and 65535")
 	}
 	target.port = int(value)
-	raw, present := object["upstream"]
 	if !present {
 		return target, nil
 	}

@@ -177,7 +177,7 @@ type backendResponse struct {
 func (b normalizedHTTPBackend) response(service, status string) backendResponse {
 	return backendResponse{
 		Name: b.Name, Service: service, Revision: b.Revision, Status: status,
-		Upstream: upstreamResponse{b.Source, b.Host, b.Port, "http"}, MaxRequests: b.MaxRequests,
+		Upstream: respondUpstream(b.Source, b.Host, b.Port, "http"), MaxRequests: b.MaxRequests,
 		ManagementDenied: b.managementDenied, RoutingDisabled: b.routingDisabled,
 	}
 }
@@ -259,7 +259,7 @@ func (h *Handler) writeHTTPBackend(w http.ResponseWriter, r *http.Request, ident
 	if err != nil {
 		return apiUnavailable()
 	}
-	change, b, problem := h.gate.prepareHTTPBackend(r.Context(), identity, store, view, input)
+	change, b, problem := h.gate.prepareHTTPBackend(r, identity, store, view, input)
 	if problem != nil {
 		return problem
 	}
@@ -294,8 +294,9 @@ func findSharedHTTPService(ctx context.Context, tx *sql.Tx, name string) (httpSe
 	return readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE sh.name = ? AND sh.deleting = 0", name))
 }
 
-func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIdentity, store *desiredStore, view *managedHTTPView,
+func (g *Gate) prepareHTTPBackend(r *http.Request, identity authenticatedIdentity, store *desiredStore, view *managedHTTPView,
 	input backendMutation) (preparedHTTPChange, normalizedHTTPBackend, *apiProblem) {
+	ctx := r.Context()
 	var change preparedHTTPChange
 	var b normalizedHTTPBackend
 	tx, err := store.db.BeginTx(ctx, nil)
@@ -344,7 +345,7 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 		return change, b, revisionFailed()
 	}
 	if !input.deleting {
-		upstream, err := g.upstreamPolicy.resolve(ctx, input.target, systemUpstreamResolver)
+		upstream, err := g.resolveRegistrationUpstream(r, identity, s.name, input.instance, input.target)
 		if errors.Is(err, errUpstreamResolution) {
 			return change, b, apiUnavailable()
 		}
@@ -356,14 +357,14 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 			return change, b, apiUnavailable()
 		}
 		if !create && b.Host == candidate.host && b.Source == candidate.source && b.Port == candidate.port &&
-			string(b.Dials) == candidate.dials && b.MaxRequests == input.maxRequests {
+			string(b.Dials) == candidate.dials && b.Binding == candidate.binding && b.MaxRequests == input.maxRequests {
 			if err := g.renewHTTPLease(ctx, tx, leaseResource{Service: s.name, Backend: b.Name}, identity, time.Now()); err != nil || tx.Commit() != nil {
 				return change, b, apiUnavailable()
 			}
 			return preparedHTTPChange{service: s, noop: true}, b, nil
 		}
 		b = normalizedHTTPBackend{Name: input.instance, Owner: identity.principalID, Host: candidate.host, Source: candidate.source,
-			Port: candidate.port, Dials: json.RawMessage(candidate.dials), MaxRequests: input.maxRequests}
+			Port: candidate.port, Binding: candidate.binding, Dials: json.RawMessage(candidate.dials), MaxRequests: input.maxRequests}
 	}
 	if !create && input.condition.match == 0 {
 		return change, b, revisionFailed()
@@ -430,7 +431,7 @@ func markEmptySharedHTTPService(ctx context.Context, tx *sql.Tx, s *httpService)
 
 func saveSharedBackend(ctx context.Context, tx *sql.Tx, service string, b normalizedHTTPBackend) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO backends (service_name, instance_name, owner_principal_id, address_source, address, port, status)
-		VALUES (?, ?, ?, ?, ?, ?, 'active') ON CONFLICT(service_name, instance_name) DO UPDATE SET
+		VALUES (?, ?, ?, ?, ?, NULLIF(?, 0), 'active') ON CONFLICT(service_name, instance_name) DO UPDATE SET
 		address_source = excluded.address_source, address = excluded.address, port = excluded.port
 		WHERE backends.owner_principal_id = excluded.owner_principal_id AND backends.status = 'active'`,
 		service, b.Name, b.Owner, b.Source, b.Host, b.Port)
@@ -440,10 +441,10 @@ func saveSharedBackend(ctx context.Context, tx *sql.Tx, service string, b normal
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errForbidden
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_backends (service_name, instance_name, revision, dials, max_requests)
-		VALUES (?, ?, ?, ?, ?) ON CONFLICT(service_name, instance_name) DO UPDATE SET
-		revision = excluded.revision, dials = excluded.dials, max_requests = excluded.max_requests`,
-		service, b.Name, b.Revision, string(b.Dials), b.MaxRequests); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO shared_http_backends (service_name, instance_name, revision, dials, max_requests, binding)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(service_name, instance_name) DO UPDATE SET
+		revision = excluded.revision, dials = excluded.dials, max_requests = excluded.max_requests, binding = excluded.binding`,
+		service, b.Name, b.Revision, string(b.Dials), b.MaxRequests, b.Binding); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE shared_http_services SET delete_when_empty = 0 WHERE name = ? AND delete_when_empty = 1", service); err != nil {
