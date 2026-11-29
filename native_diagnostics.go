@@ -70,9 +70,9 @@ type nativeConfigObservation struct {
 	err  error
 }
 
-func observeNativeConfig(ctx context.Context, gate *Gate) nativeConfigObservation {
+func observeNativeConfig(ctx context.Context, gate *Gate, includeListeners bool) nativeConfigObservation {
 	sample := nativeConfigObservation{at: time.Now().UTC()}
-	if gate.HTTPRegistration != nil {
+	if gate.HTTPRegistration != nil || includeListeners {
 		// Caddy's config lock can be held while retiring the outgoing app.
 		// Fetch the active config before acquiring the gate's read handle.
 		ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)

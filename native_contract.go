@@ -27,6 +27,7 @@ type nativeRequest struct {
 }
 
 type nativeResponse struct {
+	etag        string
 	Data        any          `json:"data,omitempty"`
 	Error       *nativeError `json:"error,omitempty"`
 	Revision    *int64       `json:"revision,omitempty"`

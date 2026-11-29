@@ -32,11 +32,14 @@ func (nativeAdmin) Routes() []caddy.AdminRoute {
 }
 
 type nativeReadRoute struct {
-	action string
-	id     int64
-	target string
-	before int64
-	limit  int
+	action     string
+	id         int64
+	target     string
+	before     int64
+	limit      int
+	collection bool
+	after      string
+	parent     string
 }
 
 func matchNativeRead(path string) nativeReadRoute {
@@ -47,7 +50,7 @@ func matchNativeRead(path string) nativeReadRoute {
 	case "config/diff":
 		return nativeReadRoute{action: "config_diff", target: "managed_config"}
 	case "operations", "revisions", "audit":
-		return nativeReadRoute{action: tail}
+		return nativeReadRoute{action: tail, collection: true}
 	}
 	collection, id, _ := strings.Cut(tail, "/")
 	number := id
@@ -60,7 +63,7 @@ func matchNativeRead(path string) nativeReadRoute {
 		}
 	case "revisions":
 	default:
-		return nativeReadRoute{}
+		return matchNativeInventory(tail)
 	}
 	if parsed, ok := nativeID(number); ok {
 		return nativeReadRoute{action: collection, id: parsed, target: id}
@@ -108,21 +111,34 @@ func (req *nativeRequest) serveRead(route nativeReadRoute) {
 	case response.Error != nil:
 		req.respond(http.StatusServiceUnavailable, response)
 	default:
+		if response.etag != "" {
+			req.w.Header().Set("ETag", response.etag)
+		}
 		req.respond(http.StatusOK, response)
 	}
 }
 
 func (route *nativeReadRoute) parseQuery(r *http.Request) *apiProblem {
-	if route.id == 0 && (route.action == "operations" || route.action == "audit" || route.action == "revisions") {
-		page, problem := parseNativePage(r.URL.RawQuery, route.action)
+	if route.collection {
+		page, problem := parseNativePage(r.URL.RawQuery, route.cursorScope())
 		if problem != nil {
 			return problem
 		}
 		route.limit = page.Limit
-		if page.After != "" {
+		route.after = page.After
+		if page.After == "" {
+			return nil
+		}
+		switch route.action {
+		case "operations", "audit", "revisions":
 			var valid bool
 			route.before, valid = nativeID(page.After)
 			if !valid {
+				return invalidInput("invalid page cursor")
+			}
+		case "revocations", "takeovers", "services/delegations":
+			id, valid := nativeID(strings.TrimLeft(page.After, "0"))
+			if !valid || inventoryNumericKey(id) != page.After {
 				return invalidInput("invalid page cursor")
 			}
 		}
@@ -150,8 +166,8 @@ func readNativeRoute(ctx context.Context, route nativeReadRoute) (nativeResponse
 	}
 	var sample nativeConfigObservation
 	switch route.action {
-	case "status", "health", "config_diff":
-		sample = observeNativeConfig(ctx, gate)
+	case "status", "health", "config_diff", "listeners":
+		sample = observeNativeConfig(ctx, gate, route.action == "listeners")
 		if activeNativeGate() != gate {
 			return nativeResponse{}, errGateUnavailable
 		}
@@ -180,6 +196,8 @@ func readNativeRoute(ctx context.Context, route nativeReadRoute) (nativeResponse
 			response, err = nativeJournal(ctx, store.db, route)
 		case "audit":
 			response, err = nativeAuditPage(ctx, store.db, route)
+		default:
+			response, err = nativeInventory(ctx, gate, store.db, route, sample)
 		}
 		return err
 	})
