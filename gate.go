@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,6 +32,7 @@ var configName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.~-]{0,127}$`)
 func init() {
 	caddy.RegisterModule(&Gate{})
 	caddy.RegisterModule(&Handler{})
+	caddy.RegisterModule(nativeAdmin{})
 }
 
 // Gate holds administrator settings shared by the registration handlers.
@@ -64,6 +66,7 @@ type Gate struct {
 	bootstrapCertificates map[certificateKey]struct{}
 	strictIdentity        identityPolicy
 	store                 atomic.Pointer[desiredStore]
+	nativeAdminReads      sync.RWMutex
 	upstreamPolicy        upstreamPolicy
 	sshGateways           map[string]sshGateway
 	drainPolicy           map[drainScope]time.Duration
@@ -272,7 +275,9 @@ func (g *Gate) Start() error {
 }
 
 func (g *Gate) Stop() error {
+	g.nativeAdminReads.Lock()
 	store := g.store.Swap(nil)
+	g.nativeAdminReads.Unlock()
 	if store == nil {
 		return nil
 	}
