@@ -43,8 +43,9 @@ type gateDiagnostics struct {
 	} `json:"effective_policy"`
 	RecentDecisions   []auditEvent `json:"recent_decisions"`
 	ConnectionClosure struct {
-		Status     string      `json:"status"`
-		LastFailed *auditEvent `json:"last_failure,omitempty"`
+		Status     string              `json:"status"`
+		LastFailed *auditEvent         `json:"last_failure,omitempty"`
+		Recent     []trafficTransition `json:"recent_actions,omitempty"`
 	} `json:"connection_closure"`
 }
 
@@ -115,6 +116,10 @@ func (h *Handler) readGateDiagnostics(w http.ResponseWriter, r *http.Request, id
 	}
 	if len(failures) != 0 {
 		data.ConnectionClosure.LastFailed = &failures[0]
+	}
+	data.ConnectionClosure.Recent, err = readRecentTrafficTransitions(ctx, tx)
+	if err != nil {
+		return apiUnavailable()
 	}
 	if err := tx.Commit(); err != nil {
 		return apiUnavailable()

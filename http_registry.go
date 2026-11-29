@@ -305,7 +305,18 @@ func (g *Gate) confirmHTTPChange(ctx context.Context, store *desiredStore, svc h
 	if _, err := tx.ExecContext(ctx, "UPDATE http_operations SET status = ? WHERE id = ?", status, svc.revision); err != nil {
 		return err
 	}
+	var activated bool
 	if status == "applied" {
+		now := time.Now()
+		activated, err = activateTrafficTransitions(ctx, tx, svc.revision, now)
+		if err != nil {
+			return err
+		}
+		if activated {
+			if err := reportDueTrafficTransitions(ctx, tx, now); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM services WHERE revision = ? AND (
 			name IN (SELECT name FROM http_registrations WHERE deleting = 1)
 			OR name IN (SELECT name FROM shared_http_services WHERE deleting = 1))`, svc.revision); err != nil {
@@ -315,7 +326,16 @@ func (g *Gate) confirmHTTPChange(ctx context.Context, store *desiredStore, svc h
 	if err := pruneSnapshots(ctx, tx, g.snapshotRetention()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if activated {
+		select {
+		case store.trafficWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
 }
 
 type preparedHTTPChange struct {

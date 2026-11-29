@@ -21,6 +21,10 @@ func (r revocationRequest) changesRoutes() bool {
 	return r.action != "deny_management"
 }
 
+func (r revocationRequest) tracksSessions() bool {
+	return r.action == "drain" || r.action == "emergency"
+}
+
 func readRevocation(w http.ResponseWriter, r *http.Request) (revocationRequest, *apiProblem) {
 	var request revocationRequest
 	body, problem := readJSONObject(w, r)
@@ -80,9 +84,9 @@ func readRevocation(w http.ResponseWriter, r *http.Request) (revocationRequest, 
 		if request.scope != "principal" {
 			return request, invalidInput("only a principal can be suspended")
 		}
-	case "disable", "delete":
+	case "disable", "delete", "drain", "emergency":
 		if request.scope != "service" && request.scope != "backend" {
-			return request, invalidInput("disable and delete require a service or backend")
+			return request, invalidInput("traffic withdrawal requires a service or backend")
 		}
 	default:
 		return request, invalidInput("unsupported revocation action")
@@ -169,14 +173,22 @@ func (h *Handler) serveRevocation(w http.ResponseWriter, r *http.Request, identi
 			status, result.Status = http.StatusAccepted, "pending"
 		}
 	}
+	if request.tracksSessions() {
+		transition, err := readTrafficTransition(store.db.QueryRowContext(r.Context(), trafficTransitionSelect+" WHERE r.id = ?", result.ID))
+		if err != nil {
+			return apiUnavailable()
+		}
+		result.Traffic = &transition
+	}
 	writeAPIJSON(w, status, result)
 	return nil
 }
 
 type revocationResult struct {
-	ID       int64  `json:"id"`
-	Status   string `json:"status"`
-	Revision int64  `json:"revision,omitempty"`
+	ID       int64              `json:"id"`
+	Status   string             `json:"status"`
+	Revision int64              `json:"revision,omitempty"`
+	Traffic  *trafficTransition `json:"traffic,omitempty"`
 }
 
 func (g *Gate) prepareRevocation(ctx context.Context, store *desiredStore, identity authenticatedIdentity, request revocationRequest,
@@ -215,6 +227,20 @@ func (g *Gate) prepareRevocation(ctx context.Context, store *desiredStore, ident
 	if err != nil {
 		return result, change, apiUnavailable()
 	}
+	if request.tracksSessions() {
+		var wait int64
+		if request.action == "drain" {
+			service, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", request.target))
+			if err != nil {
+				return result, change, apiUnavailable()
+			}
+			wait = int64(g.drainTimeout(service) / time.Second)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO traffic_transitions (revocation_id, mode, wait_seconds) VALUES (?, ?, ?)",
+			result.ID, request.action, wait); err != nil {
+			return result, change, apiUnavailable()
+		}
+	}
 	if op.id != 0 {
 		change, problem = g.finishHTTPChange(ctx, tx, view, preparedHTTPChange{service: httpService{revision: op.id}}, op)
 		return result, change, problem
@@ -231,10 +257,14 @@ func saveRevocation(ctx context.Context, tx *sql.Tx, request revocationRequest, 
 	if event := requestAudit(ctx); event != nil {
 		requestID = event.ID
 	}
+	action := request.action
+	if request.tracksSessions() {
+		action = "disable"
+	}
 	inserted, err := tx.ExecContext(ctx, `INSERT INTO revocations
 		(scope, trust_domain, target, backend, action, request_id, revision, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?)`, request.scope, request.domain, request.target,
-		request.backend, request.action, requestID, revision, time.Now().Unix())
+		request.backend, action, requestID, revision, time.Now().Unix())
 	if err != nil {
 		return revocationResult{}, err
 	}

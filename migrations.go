@@ -355,6 +355,21 @@ ALTER TABLE network_registrations_next RENAME TO http_registrations;
 `, `
 ALTER TABLE services ADD COLUMN ssh_gateway INTEGER NOT NULL DEFAULT 0
     CHECK (ssh_gateway IN (0, 1) AND (ssh_gateway = 0 OR l4_protocol = 'tcp'));
+`, `
+CREATE TABLE traffic_transitions (
+    revocation_id INTEGER PRIMARY KEY REFERENCES revocations(id),
+    mode TEXT NOT NULL CHECK (mode IN ('drain', 'emergency')),
+    wait_seconds INTEGER NOT NULL CHECK ((mode = 'emergency' AND wait_seconds = 0)
+        OR (mode = 'drain' AND wait_seconds BETWEEN 1 AND 3600)),
+    applied_ms INTEGER,
+    deadline_ms INTEGER,
+    reported_ms INTEGER,
+    CHECK ((applied_ms IS NULL AND deadline_ms IS NULL) OR
+        (applied_ms IS NOT NULL AND deadline_ms IS applied_ms + wait_seconds * 1000)),
+    CHECK (reported_ms IS NULL OR (deadline_ms IS NOT NULL AND reported_ms >= deadline_ms))
+) STRICT;
+CREATE INDEX traffic_transitions_due ON traffic_transitions(deadline_ms)
+    WHERE reported_ms IS NULL AND deadline_ms IS NOT NULL;
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

@@ -31,10 +31,18 @@ func (g *Gate) runHTTPReconciler(ctx context.Context, store *desiredStore) {
 	var lastError string
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	trafficTimer := time.NewTimer(0)
+	defer trafficTimer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-store.trafficWake:
+			g.runTrafficTransitions(ctx, trafficTimer, store, interval)
+			continue
+		case <-trafficTimer.C:
+			g.runTrafficTransitions(ctx, trafficTimer, store, interval)
+			continue
 		case <-timer.C:
 		}
 		if ctx.Err() != nil {

@@ -34,6 +34,7 @@ type desiredStore struct {
 	db               *sql.DB
 	lock             *flock.Flock
 	httpMu           sync.Mutex
+	trafficWake      chan struct{}
 	listenerMu       sync.Mutex
 	activeListeners  *listenerPolicy // guarded by listenerMu
 	runningListeners map[*listenerPolicy]bool
@@ -140,7 +141,7 @@ func openDesiredStore(path string, scope storeScope) (_ *desiredStore, err error
 	if err := db.QueryRowContext(ctx, "SELECT singleton FROM store_scope").Scan(&singleton); err != nil {
 		return nil, fmt.Errorf("initialize SQLite WAL reader state: %w", err)
 	}
-	return &desiredStore{path: path, scope: scope, db: db, lock: lock, auditDenials: rate.NewLimiter(2, 20), adminReads: rate.NewLimiter(2, 10), adminWrites: rate.NewLimiter(2, 10)}, nil
+	return &desiredStore{path: path, scope: scope, db: db, lock: lock, trafficWake: make(chan struct{}, 1), auditDenials: rate.NewLimiter(2, 20), adminReads: rate.NewLimiter(2, 10), adminWrites: rate.NewLimiter(2, 10)}, nil
 }
 
 func (s *desiredStore) Destruct() error {

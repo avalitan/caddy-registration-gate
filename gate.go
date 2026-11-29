@@ -57,6 +57,7 @@ type Gate struct {
 	BackendCleanupInterval *caddy.Duration         `json:"backend_cleanup_interval,omitempty"`
 	LeaseCapToCertificate  bool                    `json:"lease_cap_to_certificate,omitempty"`
 	ConfigGuard            routeguard.Policy       `json:"config_guard,omitempty,omitzero"`
+	DrainTimeouts          []DrainRule             `json:"drain_timeouts,omitempty"`
 
 	domainsByCA           map[[sha256.Size]byte]string
 	bootstrapCredentials  map[credentialKey]struct{}
@@ -65,6 +66,7 @@ type Gate struct {
 	store                 atomic.Pointer[desiredStore]
 	upstreamPolicy        upstreamPolicy
 	sshGateways           map[string]sshGateway
+	drainPolicy           map[drainScope]time.Duration
 	listenerPolicy        *listenerPolicy
 	previousListeners     *listenerPolicy
 	authorization         authorizationPolicy
@@ -78,6 +80,10 @@ func (*Gate) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *Gate) Provision(ctx caddy.Context) error {
+	drainPolicy, err := compileDrainPolicy(g.DrainTimeouts)
+	if err != nil {
+		return err
+	}
 	if g.AuditRetention < 0 {
 		return fmt.Errorf("audit_retention must be positive when set")
 	}
@@ -175,6 +181,7 @@ func (g *Gate) Provision(ctx caddy.Context) error {
 	g.authorization = authorization
 	g.listenerPolicy = listeners
 	g.sshGateways = gateways
+	g.drainPolicy = drainPolicy
 	g.validationLimit = rate.NewLimiter(10, 20)
 	g.logger = ctx.Slogger()
 	return nil

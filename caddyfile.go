@@ -57,6 +57,23 @@ func parseGate(d *caddyfile.Dispenser, existing any) (any, error) {
 				return nil, d.Errf("reconcile_interval must be a positive duration")
 			}
 			gate.ReconcileInterval = caddy.Duration(interval)
+		case "drain_timeout":
+			args := d.RemainingArgs()
+			if len(args) == 0 || len(args) > 3 {
+				return nil, d.ArgErr()
+			}
+			wait, err := caddy.ParseDuration(args[0])
+			if err != nil {
+				return nil, d.Errf("invalid drain_timeout: %v", err)
+			}
+			rule := DrainRule{Timeout: caddy.Duration(wait)}
+			if len(args) >= 2 && args[1] != "*" {
+				rule.Protocol = args[1]
+			}
+			if len(args) == 3 {
+				rule.Service = args[2]
+			}
+			gate.DrainTimeouts = append(gate.DrainTimeouts, rule)
 		case "audit_retention":
 			var value string
 			if gate.AuditRetention != 0 || !d.AllArgs(&value) {
