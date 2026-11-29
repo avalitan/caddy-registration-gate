@@ -80,7 +80,7 @@ func TestAuthorizationProtectsServiceAndBackendOwnership(t *testing.T) {
 	own := shared
 	own.backendOwner = "member"
 	delegated := shared
-	delegated.delegatedBackendContribution = true
+	delegated.delegation = delegateContribute | delegateManageOwn
 	independent := own
 	independent.shared = false
 	owner := plain

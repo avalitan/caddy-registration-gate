@@ -100,6 +100,9 @@ func (h *Handler) dispatchAPI(w http.ResponseWriter, r *http.Request, identity a
 	if service, takeover := strings.CutSuffix(name, "/takeover"); named && takeover && configName.MatchString(service) {
 		return h.serveTakeover(w, r, identity, service)
 	}
+	if service, delegation := strings.CutSuffix(name, "/delegations"); named && delegation && configName.MatchString(service) {
+		return h.serveDelegations(w, r, identity, service)
+	}
 	service, instance, backend := strings.Cut(name, "/backends/")
 	if named && (!configName.MatchString(service) || (backend && !configName.MatchString(instance))) {
 		return apiNotFound()

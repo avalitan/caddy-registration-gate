@@ -102,7 +102,11 @@ func (g *Gate) prepareSharedHTTPService(ctx context.Context, identity authentica
 		if err != nil {
 			return change, apiUnavailable()
 		}
-		if !g.authorization.allows(identity, serviceRead, s.access()) {
+		target := s.access()
+		if err := g.loadDelegation(ctx, tx, identity, &target); err != nil {
+			return change, apiUnavailable()
+		}
+		if !g.authorization.allows(identity, serviceRead, target) {
 			return change, apiNotFound()
 		}
 		if !g.authorization.allows(identity, serviceManage, s.access()) {
@@ -205,6 +209,9 @@ func (h *Handler) getHTTPBackend(w http.ResponseWriter, r *http.Request, identit
 	}
 	target := s.access()
 	target.backendOwner = b.Owner
+	if err := h.gate.loadDelegation(ctx, tx, identity, &target); err != nil {
+		return apiUnavailable()
+	}
 	target.managementDenied = false
 	if !h.gate.authorization.allows(identity, backendManageOwn, target) &&
 		!h.gate.authorization.allows(identity, backendContribute, target) {
@@ -314,6 +321,9 @@ func (g *Gate) prepareHTTPBackend(ctx context.Context, identity authenticatedIde
 	target := s.access()
 	target.backendOwner = b.Owner
 	target.managementDenied = target.managementDenied || b.managementDenied
+	if err := g.loadDelegation(ctx, tx, identity, &target); err != nil {
+		return change, b, apiUnavailable()
+	}
 	action := backendManageOwn
 	if create {
 		action = backendContribute

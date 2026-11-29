@@ -288,6 +288,24 @@ CREATE TABLE takeover_transfers (
     contributions TEXT NOT NULL,
     request_id TEXT NOT NULL
 ) STRICT;
+`, `
+CREATE TABLE delegations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_name TEXT NOT NULL REFERENCES services(name) ON DELETE CASCADE,
+    issuer TEXT NOT NULL REFERENCES principals(id),
+    grantee TEXT NOT NULL REFERENCES principals(id),
+    issuer_domain TEXT NOT NULL,
+    issuer_spki BLOB NOT NULL CHECK (length(issuer_spki) = 32),
+    issuer_certificate BLOB NOT NULL CHECK (length(issuer_certificate) = 32),
+    issuer_ca BLOB NOT NULL CHECK (length(issuer_ca) = 32),
+    capabilities INTEGER NOT NULL CHECK (capabilities BETWEEN 1 AND 3),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    accepted_at INTEGER,
+    revoked_at INTEGER,
+    CHECK (issuer != grantee)
+) STRICT;
+CREATE INDEX delegations_by_grantee ON delegations(service_name, grantee, revoked_at, expires_at);
 `}
 
 func migrateStore(ctx context.Context, db *sql.DB, scope storeScope) error {

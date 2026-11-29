@@ -117,6 +117,9 @@ func (g *Gate) transferService(ctx context.Context, tx *sql.Tx, view *managedHTT
 	if _, err := tx.ExecContext(ctx, "DELETE FROM service_successors WHERE service_name = ?", s.name); err != nil {
 		return result, change, apiUnavailable()
 	}
+	if _, err := tx.ExecContext(ctx, "UPDATE delegations SET revoked_at = ? WHERE service_name = ? AND revoked_at IS NULL", time.Now().Unix(), s.name); err != nil {
+		return result, change, apiUnavailable()
+	}
 	var correlation string
 	if event := requestAudit(ctx); event != nil {
 		correlation = event.ID

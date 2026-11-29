@@ -13,22 +13,40 @@ func (h *Handler) listHTTPServices(w http.ResponseWriter, r *http.Request, ident
 	if store == nil {
 		return apiUnavailable()
 	}
-	rows, err := store.db.QueryContext(r.Context(), httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL) ORDER BY s.name`)
+	ctx := r.Context()
+	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return apiUnavailable()
 	}
-	defer rows.Close()
-	services := make([]serviceResponse, 0)
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, httpServiceSelect+` WHERE (r.name IS NOT NULL OR sh.name IS NOT NULL) ORDER BY s.name`)
+	if err != nil {
+		return apiUnavailable()
+	}
+	var candidates []httpService
 	for rows.Next() {
 		s, err := readHTTPService(rows)
 		if err != nil {
+			rows.Close()
 			return apiUnavailable()
 		}
-		if h.gate.authorization.allows(identity, serviceRead, s.access()) {
+		candidates = append(candidates, s)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return apiUnavailable()
+	}
+	services := make([]serviceResponse, 0)
+	for _, s := range candidates {
+		target := s.access()
+		if err := h.gate.loadDelegation(ctx, tx, identity, &target); err != nil {
+			return apiUnavailable()
+		}
+		if h.gate.authorization.allows(identity, serviceRead, target) {
 			services = append(services, s.response())
 		}
 	}
-	if rows.Err() != nil {
+	if err := tx.Commit(); err != nil {
 		return apiUnavailable()
 	}
 	writeAPIJSON(w, http.StatusOK, struct {
@@ -42,15 +60,28 @@ func (h *Handler) getHTTPService(w http.ResponseWriter, r *http.Request, identit
 	if store == nil {
 		return apiUnavailable()
 	}
-	s, err := readHTTPService(store.db.QueryRowContext(r.Context(), httpServiceSelect+" WHERE s.name = ?", name))
+	ctx := r.Context()
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return apiUnavailable()
+	}
+	defer tx.Rollback()
+	s, err := readHTTPService(tx.QueryRowContext(ctx, httpServiceSelect+" WHERE s.name = ?", name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return apiNotFound()
 	}
 	if err != nil {
 		return apiUnavailable()
 	}
-	if (s.source == "" && s.template == "") || !h.gate.authorization.allows(identity, serviceRead, s.access()) {
+	target := s.access()
+	if err := h.gate.loadDelegation(ctx, tx, identity, &target); err != nil {
+		return apiUnavailable()
+	}
+	if (s.source == "" && s.template == "") || !h.gate.authorization.allows(identity, serviceRead, target) {
 		return apiNotFound()
+	}
+	if err := tx.Commit(); err != nil {
+		return apiUnavailable()
 	}
 	w.Header().Set("ETag", revisionETag(s.revision))
 	writeAPIJSON(w, http.StatusOK, s.response())

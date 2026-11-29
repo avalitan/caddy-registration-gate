@@ -71,6 +71,9 @@ func auditForRequest(r *http.Request, id string) *auditRequest {
 			if service, takeover := strings.CutSuffix(tail, "/takeover"); takeover && configName.MatchString(service) {
 				event.Action, event.Resource = "service_takeover", service
 			}
+			if service, delegation := strings.CutSuffix(tail, "/delegations"); delegation && configName.MatchString(service) {
+				event.Action, event.Resource = "service_delegation", service
+			}
 		}
 	}
 	return event

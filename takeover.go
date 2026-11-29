@@ -343,7 +343,7 @@ func (g *Gate) prepareTakeover(r *http.Request, store *desiredStore, identity au
 func (g *Gate) requestTakeover(r *http.Request, tx *sql.Tx, s httpService, i authenticatedIdentity) (takeoverResult, *apiProblem) {
 	ctx := r.Context()
 	now := time.Now()
-	issuer, proofExpiry, allowed := g.verifiedTakeoverIssuer(r, i.trustDomain)
+	issuer, proofExpiry, allowed := g.verifiedIssuer(r, i.trustDomain)
 	if !allowed {
 		return takeoverResult{}, apiDenied()
 	}
@@ -388,7 +388,7 @@ func (g *Gate) requestTakeover(r *http.Request, tx *sql.Tx, s httpService, i aut
 	return takeoverResult{RequestID: id, Status: "pending", Revision: s.revision}, nil
 }
 
-func (g *Gate) verifiedTakeoverIssuer(r *http.Request, domain string) ([sha256.Size]byte, time.Time, bool) {
+func (g *Gate) verifiedIssuer(r *http.Request, domain string) ([sha256.Size]byte, time.Time, bool) {
 	for _, chain := range r.TLS.VerifiedChains {
 		// Reuse the same verified leaf-to-CA binding as authentication.
 		if len(chain) < 2 || !chain[0].Equal(r.TLS.PeerCertificates[0]) {

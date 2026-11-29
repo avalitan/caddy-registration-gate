@@ -99,11 +99,22 @@ func (g *Gate) visibleHTTPLeases(ctx context.Context, tx *sql.Tx, identity authe
 		}
 		l.access.name, l.access.route, l.access.shared = l.Service, httpRoute, mode == "shared"
 		l.Expired = l.ExpiresAt <= now
-		if g.canRenewHTTPLease(identity, l) {
-			leases = append(leases, l)
+		leases = append(leases, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	eligible := leases[:0]
+	for _, lease := range leases {
+		if err := g.loadDelegation(ctx, tx, identity, &lease.access); err != nil {
+			return nil, err
+		}
+		if g.canRenewHTTPLease(identity, lease) {
+			eligible = append(eligible, lease)
 		}
 	}
-	return leases, rows.Err()
+	return eligible, nil
 }
 
 func (g *Gate) canRenewHTTPLease(identity authenticatedIdentity, l httpLease) bool {

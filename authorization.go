@@ -130,16 +130,16 @@ const httpRoute = "http"
 // validated candidate for service creation. The server supplies owner IDs and
 // delegation results from the stored resource state.
 type resourceAccess struct {
-	name                         string
-	serviceOwner                 string
-	backendOwner                 string
-	shared                       bool
-	delegatedBackendContribution bool
-	route                        string
-	listener                     string
-	advanced                     bool
-	managementDenied             bool
-	contributionsPaused          bool
+	name                string
+	serviceOwner        string
+	backendOwner        string
+	shared              bool
+	delegation          delegatedCapabilities
+	route               string
+	listener            string
+	advanced            bool
+	managementDenied    bool
+	contributionsPaused bool
 }
 
 // authorize checks the credential through the store's connection pool. A caller
@@ -173,22 +173,23 @@ func (p authorizationPolicy) allows(identity authenticatedIdentity, action permi
 		}
 	}
 	owner := target.serviceOwner == identity.principalID
-	contributor := target.shared && !target.contributionsPaused &&
-		(target.delegatedBackendContribution || hasCertificateGrant(identity, "resource:"+target.name))
+	contributionAllowed := target.shared && !target.contributionsPaused
+	certificateGrant := contributionAllowed && hasCertificateGrant(identity, "resource:"+target.name)
 	switch action {
 	case serviceCreate:
 		return target.serviceOwner == ""
 	case serviceRead:
-		return target.serviceOwner != "" && (owner || contributor)
+		return target.serviceOwner != "" && (owner || certificateGrant || contributionAllowed && target.delegation != 0)
 	case serviceManage, serviceDelegate, serviceTransfer:
 		return owner
 	case serviceTakeover:
 		return target.serviceOwner != "" && !owner
 	case backendContribute:
-		return target.serviceOwner != "" && target.shared && (owner || contributor) &&
+		return target.serviceOwner != "" && target.shared && (owner || certificateGrant || contributionAllowed && target.delegation&delegateContribute != 0) &&
 			(target.backendOwner == "" || target.backendOwner == identity.principalID)
 	case backendManageOwn:
-		return target.serviceOwner != "" && (owner || contributor) && target.backendOwner == identity.principalID
+		return target.serviceOwner != "" && (owner || certificateGrant || contributionAllowed && target.delegation&delegateManageOwn != 0) &&
+			target.backendOwner == identity.principalID
 	default:
 		return true
 	}
