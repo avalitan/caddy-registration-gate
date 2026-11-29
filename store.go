@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -42,6 +43,8 @@ type desiredStore struct {
 	adminReads       *rate.Limiter
 	adminWrites      *rate.Limiter
 	lastLeaseCleanup time.Time // guarded by httpMu
+	reconciliation   atomic.Pointer[maintenanceResult]
+	leaseCleanup     atomic.Pointer[maintenanceResult]
 }
 
 func prepareStorePath(path string) (string, error) {

@@ -41,10 +41,6 @@ type nativeError struct {
 	Details any    `json:"details,omitempty"`
 }
 
-type nativeStatus struct {
-	Ready bool `json:"ready"`
-}
-
 func newNativeRequest(w http.ResponseWriter, r *http.Request) *nativeRequest {
 	req := &nativeRequest{w: w, r: r, id: "req_" + rand.Text(), action: "unknown"}
 	w.Header().Set("Cache-Control", "no-store")

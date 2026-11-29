@@ -2,15 +2,16 @@ package registrationgate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 )
 
 const nativeBasePath = "/gate/v1"
-const nativeStatusPath = nativeBasePath + "/status"
 
 var errGateUnavailable = errors.New("registration gate is unavailable")
 
@@ -30,43 +31,159 @@ func (nativeAdmin) Routes() []caddy.AdminRoute {
 	}
 }
 
+type nativeReadRoute struct {
+	action string
+	id     int64
+	target string
+	before int64
+	limit  int
+}
+
+func matchNativeRead(path string) nativeReadRoute {
+	tail, _ := strings.CutPrefix(path, nativeBasePath+"/")
+	switch tail {
+	case "status", "health":
+		return nativeReadRoute{action: tail, target: "gate"}
+	case "config/diff":
+		return nativeReadRoute{action: "config_diff", target: "managed_config"}
+	case "operations", "revisions", "audit":
+		return nativeReadRoute{action: tail}
+	}
+	collection, id, _ := strings.Cut(tail, "/")
+	number := id
+	switch collection {
+	case "operations":
+		var prefixed bool
+		number, prefixed = strings.CutPrefix(id, "op_")
+		if !prefixed {
+			return nativeReadRoute{}
+		}
+	case "revisions":
+	default:
+		return nativeReadRoute{}
+	}
+	if parsed, ok := nativeID(number); ok {
+		return nativeReadRoute{action: collection, id: parsed, target: id}
+	}
+	return nativeReadRoute{}
+}
+
 func serveNativeAdmin(w http.ResponseWriter, r *http.Request) error {
 	req := newNativeRequest(w, r)
-	if r.URL.EscapedPath() == nativeStatusPath {
-		req.action, req.target = "status", "gate"
-		req.serveStatus()
-	} else {
-		req.fail(http.StatusNotFound, "not_found", "unknown registration gate endpoint")
-	}
+	req.serveRead(matchNativeRead(r.URL.EscapedPath()))
 	req.audit()
 	return nil
 }
 
-func (req *nativeRequest) serveStatus() {
+func (req *nativeRequest) serveRead(route nativeReadRoute) {
+	if route.action == "" {
+		req.fail(http.StatusNotFound, "not_found", "unknown registration gate endpoint")
+		return
+	}
+	req.action, req.target = route.action, route.target
 	if req.r.Method != http.MethodGet {
 		req.w.Header().Set("Allow", http.MethodGet)
-		req.fail(http.StatusMethodNotAllowed, "method_not_allowed", "registration gate status requires GET")
+		req.fail(http.StatusMethodNotAllowed, "method_not_allowed", "registration gate read requires GET")
 		return
 	}
 	if req.problem != nil {
 		req.fail(req.problem.status, req.problem.code, req.problem.message)
 		return
 	}
-	if req.r.URL.RawQuery != "" || req.r.URL.ForceQuery || req.r.ContentLength != 0 || len(req.r.TransferEncoding) != 0 {
-		req.fail(http.StatusBadRequest, "invalid_input", "registration gate status accepts no query or body")
+	if req.r.ContentLength != 0 || len(req.r.TransferEncoding) != 0 {
+		req.fail(http.StatusBadRequest, "invalid_input", "registration gate reads accept no request body")
 		return
 	}
-	ctx, cancel := context.WithTimeout(req.r.Context(), time.Second)
-	defer cancel()
-	app, err := caddy.ActiveContext().AppIfConfigured(moduleName)
-	gate, ok := app.(*Gate)
-	if err != nil || !ok || gate == nil || gate.withNativeAdminRead(ctx, func(store *desiredStore) error {
-		return store.db.PingContext(ctx)
-	}) != nil {
+	if problem := route.parseQuery(req.r); problem != nil {
+		req.fail(problem.status, problem.code, problem.message)
+		return
+	}
+
+	response, err := readNativeRoute(req.r.Context(), route)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		req.fail(http.StatusNotFound, "not_found", "registration gate record not found")
+	case err != nil:
 		req.fail(http.StatusServiceUnavailable, "gate_unavailable", errGateUnavailable.Error())
-		return
+	case response.Error != nil:
+		req.respond(http.StatusServiceUnavailable, response)
+	default:
+		req.respond(http.StatusOK, response)
 	}
-	req.respond(http.StatusOK, nativeResponse{Data: nativeStatus{Ready: true}})
+}
+
+func (route *nativeReadRoute) parseQuery(r *http.Request) *apiProblem {
+	if route.id == 0 && (route.action == "operations" || route.action == "audit" || route.action == "revisions") {
+		page, problem := parseNativePage(r.URL.RawQuery, route.action)
+		if problem != nil {
+			return problem
+		}
+		route.limit = page.Limit
+		if page.After != "" {
+			var valid bool
+			route.before, valid = nativeID(page.After)
+			if !valid {
+				return invalidInput("invalid page cursor")
+			}
+		}
+	} else if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return invalidInput("this endpoint does not accept query parameters")
+	}
+	return nil
+}
+
+func activeNativeGate() *Gate {
+	app, err := caddy.ActiveContext().AppIfConfigured(moduleName)
+	if err != nil {
+		return nil
+	}
+	gate, _ := app.(*Gate)
+	return gate
+}
+
+func readNativeRoute(ctx context.Context, route nativeReadRoute) (nativeResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	gate := activeNativeGate()
+	if gate == nil {
+		return nativeResponse{}, errGateUnavailable
+	}
+	var sample nativeConfigObservation
+	switch route.action {
+	case "status", "health", "config_diff":
+		sample = observeNativeConfig(ctx, gate)
+		if activeNativeGate() != gate {
+			return nativeResponse{}, errGateUnavailable
+		}
+	}
+	var response nativeResponse
+	err := gate.withNativeAdminRead(ctx, func(store *desiredStore) error {
+		var err error
+		switch route.action {
+		case "status", "health":
+			status, readErr := readNativeDiagnostics(ctx, gate, store, sample)
+			if readErr != nil {
+				return readErr
+			}
+			response.Data = status
+			if route.action == "health" {
+				response.Data = status.nativeHealth
+				if !status.Ready {
+					response = nativeResponse{Error: &nativeError{
+						Code: "gate_degraded", Message: "registration gate is degraded", Details: status.nativeHealth,
+					}}
+				}
+			}
+		case "config_diff":
+			response.Data, err = readNativeDiff(ctx, gate, store, sample)
+		case "operations", "revisions":
+			response, err = nativeJournal(ctx, store.db, route)
+		case "audit":
+			response, err = nativeAuditPage(ctx, store.db, route)
+		}
+		return err
+	})
+	return response, err
 }
 
 // withNativeAdminRead holds the store through a bounded read. The callback

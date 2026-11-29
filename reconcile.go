@@ -103,11 +103,27 @@ func markReconciliation(ctx context.Context, outcome string) {
 	}
 }
 
-func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *http.Client) error {
+type maintenanceResult struct {
+	At      time.Time `json:"at"`
+	Outcome string    `json:"outcome"`
+	Failed  bool      `json:"failed"`
+}
+
+func (g *Gate) reconcileHTTP(ctx context.Context, store *desiredStore, client *http.Client) (err error) {
 	if g.store.Load() != store || !store.httpMu.TryLock() {
 		return nil
 	}
 	defer store.httpMu.Unlock()
+	defer func() {
+		outcome := "healthy"
+		if event := requestAudit(ctx); event != nil && event.Outcome != "" {
+			outcome = event.Outcome
+		}
+		if err != nil {
+			outcome = reconciliationCode(err)
+		}
+		store.reconciliation.Store(&maintenanceResult{time.Now().UTC(), outcome, err != nil})
+	}()
 
 	op, err := lastHTTPOperation(ctx, store.db)
 	if err != nil {
@@ -241,15 +257,19 @@ func (g *Gate) readManagedHTTP(ctx context.Context, client *http.Client) (*manag
 	if err != nil {
 		return nil, err
 	}
-	view, err := inspectManagedHTTP(root, g.HTTPRegistration.Listener, g.ManagedAnchor, tag)
-	if err != nil {
-		return nil, err
-	}
 	store := g.store.Load()
 	if store == nil {
 		return nil, errReconcileObservation
 	}
-	view.l4, err = g.managedL4View(ctx, root, store.db)
+	return g.inspectManagedRoutes(ctx, root, tag, store.db)
+}
+
+func (g *Gate) inspectManagedRoutes(ctx context.Context, root map[string]any, tag string, db *sql.DB) (*managedHTTPView, error) {
+	view, err := inspectManagedHTTP(root, g.HTTPRegistration.Listener, g.ManagedAnchor, tag)
+	if err != nil || g.L4Registration == nil {
+		return view, err
+	}
+	view.l4, err = g.managedL4View(ctx, root, db)
 	if err != nil {
 		return nil, err
 	}

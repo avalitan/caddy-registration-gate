@@ -10,11 +10,18 @@ import (
 	"time"
 )
 
-func (g *Gate) expireHTTPLeases(ctx context.Context, store *desiredStore, client *http.Client, view *managedHTTPView, now time.Time) error {
+func (g *Gate) expireHTTPLeases(ctx context.Context, store *desiredStore, client *http.Client, view *managedHTTPView, now time.Time) (err error) {
 	interval := g.httpLeaseCleanupInterval()
 	if interval == 0 || now.Before(store.lastLeaseCleanup.Add(interval)) {
 		return nil
 	}
+	outcome := "healthy"
+	defer func() {
+		if err != nil {
+			outcome = "cleanup_failed"
+		}
+		store.leaseCleanup.Store(&maintenanceResult{time.Now().UTC(), outcome, err != nil})
+	}()
 
 	change, err := g.prepareExpiredHTTPLeases(ctx, store, view, now.Unix())
 	if err != nil {
@@ -33,8 +40,10 @@ func (g *Gate) expireHTTPLeases(ctx context.Context, store *desiredStore, client
 		return fmt.Errorf("apply lease expiry: %s", problem.code)
 	}
 	if applied {
+		outcome = "revision_applied"
 		markReconciliation(ctx, "revision_applied")
 	} else {
+		outcome = "pending"
 		markReconciliation(ctx, "pending")
 	}
 	return nil
