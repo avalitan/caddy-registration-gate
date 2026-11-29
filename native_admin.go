@@ -9,7 +9,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 )
 
-const nativeStatusPath = "/gate/v1/status"
+const nativeBasePath = "/gate/v1"
+const nativeStatusPath = nativeBasePath + "/status"
 
 var errGateUnavailable = errors.New("registration gate is unavailable")
 
@@ -23,35 +24,49 @@ func (nativeAdmin) CaddyModule() caddy.ModuleInfo {
 }
 
 func (nativeAdmin) Routes() []caddy.AdminRoute {
-	return []caddy.AdminRoute{{
-		Pattern: nativeStatusPath,
-		Handler: caddy.AdminHandlerFunc(serveNativeStatus),
-	}}
+	return []caddy.AdminRoute{
+		{Pattern: nativeBasePath, Handler: caddy.AdminHandlerFunc(serveNativeAdmin)},
+		{Pattern: nativeBasePath + "/", Handler: caddy.AdminHandlerFunc(serveNativeAdmin)},
+	}
 }
 
-func serveNativeStatus(w http.ResponseWriter, r *http.Request) error {
-	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != nativeStatusPath {
-		writeNativeError(w, http.StatusNotFound, "not_found", "unknown registration gate endpoint")
-		return nil
+func serveNativeAdmin(w http.ResponseWriter, r *http.Request) error {
+	req := newNativeRequest(w, r)
+	if r.URL.EscapedPath() == nativeStatusPath {
+		req.action, req.target = "status", "gate"
+		req.serveStatus()
+	} else {
+		req.fail(http.StatusNotFound, "not_found", "unknown registration gate endpoint")
 	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeNativeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "registration gate status requires GET")
-		return nil
+	req.audit()
+	return nil
+}
+
+func (req *nativeRequest) serveStatus() {
+	if req.r.Method != http.MethodGet {
+		req.w.Header().Set("Allow", http.MethodGet)
+		req.fail(http.StatusMethodNotAllowed, "method_not_allowed", "registration gate status requires GET")
+		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	if req.problem != nil {
+		req.fail(req.problem.status, req.problem.code, req.problem.message)
+		return
+	}
+	if req.r.URL.RawQuery != "" || req.r.URL.ForceQuery || req.r.ContentLength != 0 || len(req.r.TransferEncoding) != 0 {
+		req.fail(http.StatusBadRequest, "invalid_input", "registration gate status accepts no query or body")
+		return
+	}
+	ctx, cancel := context.WithTimeout(req.r.Context(), time.Second)
 	defer cancel()
 	app, err := caddy.ActiveContext().AppIfConfigured(moduleName)
 	gate, ok := app.(*Gate)
 	if err != nil || !ok || gate == nil || gate.withNativeAdminRead(ctx, func(store *desiredStore) error {
 		return store.db.PingContext(ctx)
 	}) != nil {
-		writeNativeError(w, http.StatusServiceUnavailable, "gate_unavailable", errGateUnavailable.Error())
-		return nil
+		req.fail(http.StatusServiceUnavailable, "gate_unavailable", errGateUnavailable.Error())
+		return
 	}
-	writeAPIJSON(w, http.StatusOK, map[string]any{"data": map[string]bool{"ready": true}})
-	return nil
+	req.respond(http.StatusOK, nativeResponse{Data: nativeStatus{Ready: true}})
 }
 
 // withNativeAdminRead holds the store through a bounded read. The callback
@@ -66,12 +81,6 @@ func (g *Gate) withNativeAdminRead(ctx context.Context, read func(*desiredStore)
 		return errGateUnavailable
 	}
 	return read(store)
-}
-
-func writeNativeError(w http.ResponseWriter, status int, code, message string) {
-	writeAPIJSON(w, status, map[string]any{
-		"error": map[string]string{"code": code, "message": message},
-	})
 }
 
 var _ caddy.AdminRouter = nativeAdmin{}
