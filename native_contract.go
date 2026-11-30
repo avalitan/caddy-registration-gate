@@ -18,12 +18,13 @@ type nativeRequest struct {
 	id      string
 	problem *apiProblem
 
-	initiator string
-	reason    string
-	action    string
-	target    string
-	result    string
-	status    int
+	initiator     string
+	correlationID string
+	reason        string
+	action        string
+	target        string
+	result        string
+	status        int
 }
 
 type nativeResponse struct {
@@ -52,6 +53,12 @@ func newNativeRequest(w http.ResponseWriter, r *http.Request) *nativeRequest {
 		req.initiator, req.problem = nativeAuditText(labels[0], 128, "initiator")
 	} else if len(labels) > 1 {
 		req.problem = invalidInput("supply at most one X-Gate-Initiator header")
+	}
+	ids := r.Header.Values("X-Request-ID")
+	if len(ids) == 1 && configName.MatchString(ids[0]) {
+		req.correlationID = ids[0]
+	} else if len(ids) != 0 && req.problem == nil {
+		req.problem = invalidInput("supply one valid X-Request-ID header")
 	}
 	return req
 }

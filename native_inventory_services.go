@@ -95,6 +95,8 @@ func nativeServices(ctx context.Context, tx *sql.Tx, route nativeReadRoute) (nat
 			return nativeResponse{}, err
 		}
 		where, args = " WHERE s.owner_principal_id = ? AND s.name > ?", []any{route.parent}
+	} else if route.filter != "" {
+		where, args = " WHERE s.service_type = ? AND s.name > ?", []any{route.filter}
 	}
 	return inventoryPage(ctx, tx, route, nativeServiceSelect+where+" ORDER BY s.name LIMIT ?", args, scanNativeService)
 }
@@ -161,9 +163,13 @@ type nativeLease struct {
 
 func nativeLeases(ctx context.Context, tx *sql.Tx, route nativeReadRoute) (nativeResponse, error) {
 	now := time.Now().Unix()
+	where, args := " WHERE page_key > ?", []any(nil)
+	if route.filter == "true" {
+		where, args = " WHERE expires_at <= ? AND page_key > ?", []any{now}
+	}
 	return inventoryPage(ctx, tx, route, `SELECT service_name, COALESCE(backend_name, ''), renewer_principal_id,
 		policy, expires_at, last_heartbeat_at, service_name || '/' || COALESCE(backend_name, '') AS page_key
-		FROM leases WHERE page_key > ? ORDER BY page_key LIMIT ?`, nil,
+		FROM leases`+where+" ORDER BY page_key LIMIT ?", args,
 		func(row rowScanner) (string, nativeLease, error) {
 			var l nativeLease
 			var key string

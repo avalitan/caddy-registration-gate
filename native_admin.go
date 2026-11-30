@@ -40,6 +40,7 @@ type nativeReadRoute struct {
 	collection bool
 	after      string
 	parent     string
+	filter     string
 }
 
 func matchNativeRead(path string) nativeReadRoute {
@@ -120,7 +121,11 @@ func (req *nativeRequest) serveRead(route nativeReadRoute) {
 
 func (route *nativeReadRoute) parseQuery(r *http.Request) *apiProblem {
 	if route.collection {
-		page, problem := parseNativePage(r.URL.RawQuery, route.cursorScope())
+		rawQuery, problem := route.inventoryQuery(r.URL.RawQuery)
+		if problem != nil {
+			return problem
+		}
+		page, problem := parseNativePage(rawQuery, route.cursorScope())
 		if problem != nil {
 			return problem
 		}

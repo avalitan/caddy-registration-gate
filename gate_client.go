@@ -20,8 +20,10 @@ import (
 const gateResponseLimit = 8 * 1024 * 1024
 
 type gateClient struct {
-	endpoint gateEndpoint
-	http     *http.Client
+	endpoint      gateEndpoint
+	http          *http.Client
+	initiator     string
+	correlationID string
 }
 
 func newGateClient(endpoint gateEndpoint, timeout time.Duration) *gateClient {
@@ -49,10 +51,13 @@ func newGateClient(endpoint gateEndpoint, timeout time.Duration) *gateClient {
 }
 
 type gateCLIResponse struct {
-	Status    int
-	ETag      string
-	RequestID string
-	JSON      json.RawMessage
+	Status     int
+	ETag       string
+	RequestID  string
+	JSON       json.RawMessage
+	Data       json.RawMessage
+	NextCursor string
+	Details    json.RawMessage
 }
 
 type gateConnectionError struct {
@@ -121,6 +126,12 @@ func (c *gateClient) get(ctx context.Context, resource string, query url.Values)
 		return response, errors.New("cannot construct Caddy Admin API request")
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.initiator != "" {
+		req.Header.Set("X-Gate-Initiator", c.initiator)
+	}
+	if c.correlationID != "" {
+		req.Header.Set("X-Request-ID", c.correlationID)
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return response, c.connectionError(err)
@@ -133,15 +144,17 @@ func (c *gateClient) get(ctx context.Context, resource string, query url.Values)
 		return response, c.connectionError(err)
 	}
 	var payload struct {
-		Data      json.RawMessage `json:"data"`
-		RequestID string          `json:"request_id"`
-		Error     *struct {
-			Code string `json:"code"`
+		Data       json.RawMessage `json:"data"`
+		RequestID  string          `json:"request_id"`
+		NextCursor string          `json:"next_cursor"`
+		Error      *struct {
+			Code    string          `json:"code"`
+			Details json.RawMessage `json:"details"`
 		} `json:"error"`
 	}
 	valid := len(raw) <= gateResponseLimit && utf8.Valid(raw) && json.Unmarshal(raw, &payload) == nil
-	if valid {
-		response.JSON, response.RequestID = raw, payload.RequestID
+	if valid && configName.MatchString(payload.RequestID) {
+		response.RequestID = payload.RequestID
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		problem := &gateHTTPError{Status: res.StatusCode, Code: "http_error", RequestID: response.RequestID}
@@ -150,12 +163,14 @@ func (c *gateClient) get(ctx context.Context, resource string, query url.Values)
 		}
 		if valid && payload.Error != nil && gateAPIErrorCode(payload.Error.Code) {
 			problem.Code = payload.Error.Code
+			response.JSON, response.Details = raw, payload.Error.Details
 		}
 		return response, problem
 	}
 	if !valid || len(payload.Data) == 0 || payload.Error != nil {
 		return response, &gateConnectionError{Code: "invalid_response", Endpoint: c.endpoint}
 	}
+	response.JSON, response.Data, response.NextCursor = raw, payload.Data, payload.NextCursor
 	return response, nil
 }
 

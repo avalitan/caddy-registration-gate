@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -42,11 +43,42 @@ func matchNativeInventory(tail string) nativeReadRoute {
 }
 
 func (r nativeReadRoute) cursorScope() string {
+	scope := r.action
+	if r.filter != "" {
+		scope += ":" + r.filter
+	}
 	if r.parent != "" {
 		digest := sha256.Sum256([]byte(r.parent))
-		return r.action + ":" + hex.EncodeToString(digest[:])
+		return scope + ":" + hex.EncodeToString(digest[:])
 	}
-	return r.action
+	return scope
+}
+
+func (r *nativeReadRoute) inventoryQuery(raw string) (string, *apiProblem) {
+	var field string
+	switch r.action {
+	case "services":
+		field = "type"
+	case "leases":
+		field = "expired"
+	default:
+		return raw, nil
+	}
+	query, err := url.ParseQuery(raw)
+	if err != nil {
+		return "", invalidInput("invalid inventory query")
+	}
+	values, present := query[field]
+	if !present {
+		return raw, nil
+	}
+	if len(values) != 1 || (field == "type" && values[0] != "http" && values[0] != "tcp") ||
+		(field == "expired" && values[0] != "true") {
+		return "", invalidInput("invalid inventory filter")
+	}
+	r.filter = values[0]
+	query.Del(field)
+	return query.Encode(), nil
 }
 
 func nativeInventory(ctx context.Context, g *Gate, db *sql.DB, route nativeReadRoute, sample nativeConfigObservation) (nativeResponse, error) {

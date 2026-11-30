@@ -13,6 +13,7 @@ import (
 type nativeAuditEvent struct {
 	Timestamp       time.Time       `json:"timestamp"`
 	RequestID       string          `json:"request_id"`
+	CorrelationID   string          `json:"correlation_id,omitempty"`
 	AuthSource      string          `json:"auth_source"`
 	AuthMethod      string          `json:"auth_method"`
 	Source          string          `json:"source"`
@@ -34,18 +35,19 @@ type nativeTransport struct {
 
 func (req *nativeRequest) auditEvent() nativeAuditEvent {
 	return nativeAuditEvent{
-		Timestamp:  time.Now().UTC(),
-		RequestID:  req.id,
-		AuthSource: "caddy_admin_api",
-		AuthMethod: "listener_access",
-		Source:     "native_admin",
-		Initiator:  req.initiator,
-		Reason:     req.reason,
-		Transport:  nativeTransportFor(req.r),
-		Action:     req.action,
-		Target:     req.target,
-		Result:     req.result,
-		HTTPStatus: req.status,
+		Timestamp:     time.Now().UTC(),
+		RequestID:     req.id,
+		CorrelationID: req.correlationID,
+		AuthSource:    "caddy_admin_api",
+		AuthMethod:    "listener_access",
+		Source:        "native_admin",
+		Initiator:     req.initiator,
+		Reason:        req.reason,
+		Transport:     nativeTransportFor(req.r),
+		Action:        req.action,
+		Target:        req.target,
+		Result:        req.result,
+		HTTPStatus:    req.status,
 	}
 }
 
